@@ -10,8 +10,6 @@ import {DirectoryService} from '../src/obsidian/directory-service';
 import {isolatedNotes} from '../src/ui/statistics';
 import {rootPaths} from '../src/ui/navigation';
 import {directoryGraphData} from '../src/ui/native-graph/data';
-import {knowledgeMap} from '../src/graph/knowledge-map';
-import {buildKnowledgeSnapshot} from '../src/world/snapshot';
 
 const diskSamples: string[] = [];
 function sample(initial: Record<string, string | null>, disk?: string) {
@@ -94,9 +92,6 @@ describe('directory projection', () => {
     expect(f.graph.get('Empty')).toBeDefined();expect(f.graph.get('asset.pdf')).toBeUndefined();
     expect(rootPaths(f.graph,'/').get('Topic/Child.md')).toEqual(['/','Topic','Topic/Child.md']);
     expect(directoryGraphData(f.graph).nodes['Topic/Child.md']!.links['Topic/Topic.md']).toBe(true);
-    const map=knowledgeMap(f.graph,{root:'/',attention:'/'});
-    expect(map.cards.find(c=>c.id==='Topic')!.members).toEqual(['Topic/Child.md','Topic/Topic.md']);
-    expect(buildKnowledgeSnapshot(f.graph,{root:'/',attention:'/'}).snapshot.relations.filter(e=>e.kind==='jump')).toHaveLength(2);
     expect(isolatedNotes(f.graph)).toEqual([]);f.indexer.stop();
   });
   it('counts notes as isolated even when they have directory parents', () => {

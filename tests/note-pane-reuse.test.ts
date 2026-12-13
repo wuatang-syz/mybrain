@@ -58,9 +58,9 @@ describe('one companion note per graph', () => {
     await f.plugin.openNote('B.md', f.sourceLeaf);
     expect(f.right!.state.file).toBe('B.md');expect(f.root.children).toHaveLength(2);
   });
-  it('creates one split for rapid graph and world requests and keeps the manual ratio afterward', async () => {
+  it('creates one split for rapid graph requests and keeps the manual ratio afterward', async () => {
     const f = fixture();
-    await Promise.all([f.plugin.openNote('A.md', f.sourceLeaf), f.plugin.openMapNote('B.md', f.sourceLeaf)]);
+    await Promise.all([f.plugin.openNote('A.md', f.sourceLeaf), f.plugin.openNote('B.md', f.sourceLeaf)]);
     expect(f.workspace.createLeafBySplit).toHaveBeenCalledOnce();
     expect(f.root.children).toHaveLength(2);expect(f.leaves).toHaveLength(2);
     const right = f.leaves[1]! as unknown as ReturnType<typeof makeLeaf>;

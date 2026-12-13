@@ -15,6 +15,21 @@ function fixture(folder='') {
   return {plugin,files,create,createFolder};
 }
 describe('plugin note creation',()=>{
+  it('does not scan or rewrite Markdown on startup and saves settings on unload', async () => {
+    const plugin = new BrainPlugin({} as never, {} as never);
+    const getMarkdownFiles = vi.fn(() => []), read = vi.fn(), process = vi.fn(), saveData = vi.fn();
+    const addCommand = vi.fn();
+    Object.assign(plugin, {app: {workspace: {onLayoutReady: (fn: () => void) => fn(), on: vi.fn(), getLeavesOfType: () => []},
+      vault: {getMarkdownFiles, read, process}}, loadData: async () => ({version: 4}),
+      registerView: vi.fn(), addRibbonIcon: vi.fn(), addCommand, addSettingTab: vi.fn(), register: vi.fn(), registerEvent: vi.fn(), saveData});
+    await plugin.onload();
+    expect(getMarkdownFiles).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    expect(process).not.toHaveBeenCalled();
+    expect(addCommand).toHaveBeenCalledWith(expect.objectContaining({id: 'preview-legacy-relations'}));
+    plugin.onunload();
+    await vi.waitFor(() => expect(saveData).toHaveBeenCalledWith(expect.objectContaining({version: 4})));
+  });
   it('waits for migration before indexing and starts only once for concurrent readers', async () => {
     const plugin = Object.create(BrainPlugin.prototype) as BrainPlugin;
     let release!: () => void;
@@ -50,15 +65,15 @@ describe('global root persistence', () => {
     plugin.setGlobalRoot('Root.md'); expect(plugin.data.globalRoot).toBe('/'); expect(openBrain).toHaveBeenCalledWith('/');
     expect(loadBrainData(JSON.parse(JSON.stringify(plugin.data))).globalRoot).toBe('/');
   });
-  it.each([['Folder/Root.md', 'Folder/Renamed.md'], ['Folder', 'Moved']])('remaps the fixed root and shared positions on rename %s', async (from, to) => {
+  it.each([['Folder/Root.md', 'Folder/Renamed.md'], ['Folder', 'Moved']])('remaps the fixed root and saved layouts on rename %s', async (from, to) => {
     const {plugin} = fixture();
     plugin.data.globalRoot = 'Folder/Root.md';
-    plugin.data.mapLayout.nodes['Folder/Root.md'] = {x: 10, y: 20};
+    plugin.data.layouts['Folder/Root.md'] = {positions: {}, pinned: []};
     Object.assign(plugin, {views: () => [], scheduleSave: vi.fn(), relations: {repairRename: vi.fn(async () => {})}});
     await (plugin as unknown as {onRename(from: string, to: string): Promise<void>}).onRename(from, to);
     const expected = from === 'Folder' ? 'Moved/Root.md' : 'Folder/Renamed.md';
     expect(plugin.data.globalRoot).toBe('/');
-    expect(plugin.data.mapLayout.nodes[expected]).toEqual({x: 10, y: 20});
+    expect(plugin.data.layouts[expected]).toEqual({positions: {}, pinned: []});
   });
 });
 

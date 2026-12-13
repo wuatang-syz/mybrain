@@ -1,0 +1,31 @@
+name: Publish TheMind 0.3.0
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/release-0.3.0.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm test
+      - run: npm run lint
+      - run: npm run package && npm run release:check
+      - name: Publish the three Obsidian assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(node -p "require('./manifest.json').version")" = 0.3.0
+          gh release create 0.3.0 main.js manifest.json styles.css --target "$GITHUB_SHA" --title 'TheMind 0.3.0' --notes 'TheMind 现专注于思维导图和关系图谱。移除插件付费授权、学习智能体和知识世界。更新保留已有 Markdown 笔记。建议先备份笔记库和插件设置。'

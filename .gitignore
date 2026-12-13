@@ -10,9 +10,3 @@ test-results/
 *.key
 *.license
 commerce-private/
-
-output/
-.playwright-cli/
-.env
-.env.*
-

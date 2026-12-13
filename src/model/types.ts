@@ -33,28 +33,6 @@ export interface Neighborhood {
 export interface Point { x: number; y: number }
 export interface Viewport { x: number; y: number; scale: number }
 export interface LayoutState { positions: Record<NoteId, Point>; pinned: NoteId[]; viewport?: Viewport; order?: NoteId[]; windows?: Partial<Record<'parent' | 'child' | 'sibling' | 'jump', number>>; windowVersion?: 3 }
-/**
- * Knowledge map layout is card based: `cards` holds whole-cluster offsets and `nodes` holds the
- * absolute position of individually dragged notes. Card boxes are always recomputed from those
- * two inputs so a moved node can never leave its card behind.
- */
-export interface MapLayoutState {
-  version: 2;
-  nodes: Record<NoteId, Point>;
-  cards: Record<NoteId, Point>;
-  viewport?: Viewport;
-  universe?: UniverseState;
-}
-export interface Point3 {x: number; y: number; z: number}
-/** Three-dimensional state is separate from the legacy card coordinates. */
-export interface UniverseState {
-  version: 1;
-  level: NoteId | null;
-  camera: Point3;
-  target: Point3;
-  positions: Record<NoteId, Point3>;
-  motion: boolean;
-}
 export interface RelationRequest {
   focus: NoteId;
   target: NoteId;

@@ -1,9 +1,9 @@
 {
   "id": "themind",
   "name": "TheMind",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "minAppVersion": "1.8.7",
-  "description": "Organize notes with parent, child, jump and sibling relationships in a focus-centered graph.",
+  "description": "Explore folders and linked notes in a mind map or relationship graph, and organize files directly from the graph.",
   "author": "Obsidian Brain contributors",
   "isDesktopOnly": true
 }

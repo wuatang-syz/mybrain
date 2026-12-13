@@ -1,11 +1,8 @@
 import type {NoteDetails} from './ui/note-fields';
-import {commerce} from './licensing/config';
-import {verifyLicense} from './licensing/verify';
-import {LicenseModal} from './licensing/ui';
 import { Notice, Plugin, TFile, normalizePath, getFrontMatterInfo, parseYaml, stringifyYaml, type WorkspaceLeaf } from 'obsidian';
 import { GraphIndex } from './graph';
 import { VaultIndexer } from './obsidian/indexer';
-import {migrateLegacyRelations} from './obsidian/migration';
+import {LegacyRelationsModal} from './ui/legacy-relations-modal';
 import {DirectoryService} from './obsidian/directory-service';
 import {VAULT_ROOT} from './graph/directory';
 import { BrainSettingTab, loadBrainData, type BrainData } from './settings';
@@ -13,57 +10,40 @@ import { BrainView, VIEW_TYPE } from './ui/view';
 import { NewNoteModal } from './ui/dialogs';
 import { registerBrainCommands } from './commands';
 import { findCompanionNote, initializeNoteSplit } from './ui/note-pane';
-import { removeWorldRefs, renameWorldRefs } from './world/theme';
 
 export default class BrainPlugin extends Plugin {
-  licensed = false;
-  showLicense(): void {new LicenseModal(this).open();}
-  async saveLicense(token: string): Promise<void> {
-    if (this.saveTimer) {clearTimeout(this.saveTimer); this.saveTimer = undefined;}
-    await this.saves;
-    const next = {...this.data, licenseToken: token};
-    await this.saveData(next);
-    this.data.licenseToken = token;
-  }
   data!: BrainData;
   graph = new GraphIndex();
   relations!: DirectoryService;
   indexer!: VaultIndexer;
   private started = false;
+  private migration?: LegacyRelationsModal;
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
   private saves = Promise.resolve();
   private destroyed = false;
   private noteLeaf: WorkspaceLeaf | undefined;
   private noteQueue: Promise<void> = Promise.resolve();
   private noteSplits = new WeakMap<object, object>();
-  private worldRefsPruned = false;
   private ready: Promise<void> = Promise.resolve();
   async onload(): Promise<void> {
     this.data = loadBrainData(await this.loadData());
-    this.licensed = !!await verifyLicense(this.data.licenseToken ?? '', commerce.publicKey);
-    if (!this.licensed) {
-      this.registerView(VIEW_TYPE, leaf => new BrainView(leaf, this));
-      this.addRibbonIcon('brain-circuit', '购买或激活 TheMind', () => this.showLicense());
-      this.addCommand({id: 'open-brain', name: '购买或激活 TheMind', callback: () => this.showLicense()});
-      this.addSettingTab(new BrainSettingTab(this.app, this));
-      return;
-    }
     this.indexer = new VaultIndexer(this.app, this.graph, {onRename: (from, to) => this.onRename(from, to),
-      onError: error => this.report(error), onReady: () => this.pruneWorldRefs()});
+      onError: error => this.report(error)});
     this.relations = new DirectoryService(this.app, this.graph, this.indexer);
-    // Let the host populate its link cache before deduplicating migrated references.
-    this.ready = new Promise(resolve => this.app.workspace.onLayoutReady(() => {
-      void migrateLegacyRelations(this.app, () => !this.destroyed).then(result => {
-        if (result.errors.length && !this.destroyed) new Notice(`旧关系迁移未完成，以下笔记原文已保留：\n${result.errors.join('\n')}`, 15000);
-      }).catch(error => this.report(error)).finally(resolve);
-    }));
+    // Layout readiness gates indexing. Legacy note rewrites require a reviewed, explicit command.
+    this.ready = new Promise(resolve => this.app.workspace.onLayoutReady(() => resolve()));
     this.registerView(VIEW_TYPE, leaf => new BrainView(leaf, this));
-    this.addRibbonIcon('brain-circuit', '打开 Brain', () => {void this.openBrain();});
+    this.addRibbonIcon('brain-circuit', '打开 TheMind', () => {void this.openBrain();});
     this.addCommand({id: 'open-brain', name: '打开知识图谱', callback: () => {void this.openBrain();}});
     this.addCommand({id: 'focus-active-note', name: '以当前笔记为中心', callback: () => {
       const file = this.app.workspace.getActiveFile(); void this.openBrain(file?.extension === 'md' ? file.path : undefined);
     }});
     this.addCommand({id: 'new-brain-note', name: '新建笔记', callback: () => this.newNote()});
+    this.addCommand({id: 'preview-legacy-relations', name: '预览旧关系迁移', callback: () => {
+      if (this.destroyed || this.migration) return;
+      this.migration = new LegacyRelationsModal(this.app, () => {this.migration = undefined;});
+      this.migration.open();
+    }});
     this.addCommand({id: 'choose-global-root', name: '选择全局根节点', callback: () => this.chooseGlobalRoot()});
     this.addCommand({id: 'go-global-root', name: '回到全局根节点', callback: () => {
       void this.openBrain(VAULT_ROOT);
@@ -149,24 +129,6 @@ export default class BrainPlugin extends Plugin {
     await this.indexer.settled();
     this.data.globalRoot = VAULT_ROOT;
     delete this.data.layouts[path];
-    delete this.data.mapLayout.nodes[path];
-    delete this.data.mapLayout.cards[path];
-    if (this.data.mapLayout.universe) {
-      delete this.data.mapLayout.universe.positions[path];
-      if (this.data.mapLayout.universe.level === path) this.data.mapLayout.universe = undefined;
-    }
-    if (this.data.mapAttention === path) this.data.mapAttention = this.data.globalRoot;
-    removeWorldRefs(this.data.knowledgeWorld, id => !this.graph.get(id));
-    this.scheduleSave(); this.refreshViews();
-  }
-  /**
-   * Knowledge world references are only pruned once the first scan is ready, so a slow index never
-   * deletes configuration for notes that simply have not been read yet.
-   */
-  private pruneWorldRefs(): void {
-    if (this.worldRefsPruned) return;
-    this.worldRefsPruned = true;
-    removeWorldRefs(this.data.knowledgeWorld, id => !this.graph.get(id));
     this.scheduleSave(); this.refreshViews();
   }
   async editNote(path: string, source?: WorkspaceLeaf): Promise<void> {
@@ -200,10 +162,6 @@ export default class BrainPlugin extends Plugin {
     }, {name: file.basename, icon: typeof properties.icon === 'string' ? properties.icon : '', tags, body: original.slice(info.contentStart)}, this.graph.all().filter(note => !!note.notePath && note.notePath !== path), id => {void this.editNote(id, source).catch(error => this.report(error));}).open();
   }
   private noteRequest?: {path: string; source?: WorkspaceLeaf; promise: Promise<void>};
-  /** Every graph mode shares the same serial companion editor path. */
-  openMapNote(path: string, source: WorkspaceLeaf): Promise<void> {
-    return this.openNote(path, source);
-  }
   openNote(path: string, source?: WorkspaceLeaf): Promise<void> {
     path = this.notePath(path) ?? '';
     if (!path) return Promise.resolve();
@@ -266,19 +224,6 @@ export default class BrainPlugin extends Plugin {
     const map = (path: string) => path === from || path.startsWith(`${from}/`) ? to + path.slice(from.length) : path;
     if (this.data.focus) this.data.focus = map(this.data.focus);
     this.data.globalRoot = VAULT_ROOT;
-    if (this.data.mapSelected) this.data.mapSelected = map(this.data.mapSelected);
-    if (this.data.mapAttention) this.data.mapAttention = map(this.data.mapAttention);
-    renameWorldRefs(this.data.knowledgeWorld, map);
-    this.data.mapLayout = {
-      ...this.data.mapLayout,
-      nodes: Object.fromEntries(Object.entries(this.data.mapLayout.nodes).map(([id, p]) => [map(id), p])),
-      cards: Object.fromEntries(Object.entries(this.data.mapLayout.cards).map(([id, p]) => [map(id), p])),
-      ...(this.data.mapLayout.universe ? {universe: {
-        ...this.data.mapLayout.universe,
-        level: this.data.mapLayout.universe.level ? map(this.data.mapLayout.universe.level) : null,
-        positions: Object.fromEntries(Object.entries(this.data.mapLayout.universe.positions).map(([id, p]) => [map(id), p])),
-      }} : {}),
-    };
     this.data.history = this.data.history.map(map);
     this.data.layouts = Object.fromEntries(Object.entries(this.data.layouts).map(([id, state]) => [map(id), {
       ...state, positions: Object.fromEntries(Object.entries(state.positions).map(([path, point]) => [map(path), point])), pinned: state.pinned.map(map),
@@ -289,6 +234,7 @@ export default class BrainPlugin extends Plugin {
 
   }
   onunload(): void {
+    this.migration?.close();
     this.noteLeaf?.view.containerEl.closest('.workspace-tabs')?.removeClass('brain-note-pane');
     this.destroyed = true;
     if (this.saveTimer) clearTimeout(this.saveTimer);

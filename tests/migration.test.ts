@@ -1,8 +1,27 @@
 import {describe, expect, it, vi} from 'vitest';
 import type {App} from 'obsidian';
-import {migrateLegacyContent, migrateLegacyRelations} from '../src/obsidian/migration';
+import {applyLegacyChanges, migrateLegacyContent, migrateLegacyRelations, previewLegacyRelations} from '../src/obsidian/migration';
 
 describe('legacy relation migration', () => {
+  it('only writes the approved subset and declines changed or replaced notes', async () => {
+    const original = '---\nbrain-jumps: ["[[B]]"]\n---\nbody';
+    const files = ['a.md','b.md','c.md','d.md'].map(path => ({path, content: original}));
+    const process = vi.fn(async (file: typeof files[number], change: (s: string) => string) => {file.content = change(file.content);});
+    const app = {vault: {getMarkdownFiles: () => files, read: async (f: typeof files[number]) => f.content, process,
+      getAbstractFileByPath: (path: string) => files.find(item => item.path === path)},
+      metadataCache: {getFileCache: () => ({})}} as unknown as App;
+    const preview = await previewLegacyRelations(app);
+    expect(preview.changes).toHaveLength(4);
+    expect(process).not.toHaveBeenCalled();
+    files[1]!.content = 'external edit';
+    files[2] = {...files[2]!};
+    const result = await applyLegacyChanges(app, preview.changes.slice(0, 3));
+    expect(result.migrated).toBe(1);
+    expect(result.errors).toHaveLength(2);
+    expect(files.map(f => f.content)).toEqual(['body\n\n[[B]]\n', 'external edit', original, original]);
+    expect(await applyLegacyChanges(app, preview.changes.slice(3), () => false)).toEqual({migrated: 0, errors: []});
+    expect(files[3]!.content).toBe(original);
+  });
   it('preserves properties and body, including aliases and heading/block links', () => {
     const original = '---\nicon: 💡\ntags: [one]\nbrain-parents: invalid\nbrain-jumps:\n  - "[[B|Alias]]"\n  - "[[C#Heading]]"\n  - "[[D#^block]]"\n  - "[[Missing]]"\n---\noriginal';
     const next = migrateLegacyContent(original);

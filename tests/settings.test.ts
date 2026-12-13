@@ -4,6 +4,10 @@ import {loadBrainData} from '../src/settings';
 import {defaultShortcuts} from '../src/shortcuts';
 import {DEFAULT_MIND_MAP} from '../src/mind-map-settings';
 describe('persisted state validation',()=>{
+  it('keeps only supported settings', () => {
+    const saved = loadBrainData({version: 4, obsolete: 'unused'});
+    expect(saved).not.toHaveProperty('obsolete');
+  });
   it('uses offline desktop defaults for absent data',()=>{
     const data=loadBrainData(null);expect(data.settings).toEqual({maxNodes:200,newNoteFolder:'',followActive:false,shortcuts:defaultShortcuts(),mindMap:DEFAULT_MIND_MAP});expect(data.focus).toBe('/');
   });

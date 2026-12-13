@@ -1,5 +1,4 @@
 import {VAULT_ROOT, joinPath, parentPath} from '../graph/directory';
-import {renderLicense} from '../licensing/ui';
 import {DirectoryDialog} from './directory-dialog';
 import {directoryGraphData} from './native-graph/data';
 import {loadMindMapSettings, type MindMapSettings} from '../mind-map-settings';
@@ -10,18 +9,12 @@ import { ItemView, Menu, Platform, setIcon, stringifyYaml, type WorkspaceLeaf } 
 import type BrainPlugin from '../main';
 import type { GraphEdge, LayoutState, Neighborhood, Point, RelationKind, RelationRequest } from '../model/types';
 import { NativeGraphCanvas } from './native-graph';
-import { KnowledgeWorldCanvas } from '../world/canvas';
-import { buildKnowledgeSnapshot } from '../world/snapshot';
-import { WorldSettingsPanel, type WorldPanelTarget } from '../world/panel';
-import { levelName, newWorldState, removeWorldRefs, renameWorldRefs, resolveTheme, setTheme, themeConfig, themeOptions, viewKey } from '../world/theme';
-import type { KnowledgeWorldState, WorldThemeConfig } from '../world/types';
 import { NodeCreator, type CreatorRequest } from './creator';
 import { NotePicker, RelationModal, showOverflow } from './dialogs';
 import { rootPaths } from './navigation';
 import { BrainToolbar, type BrainMode } from './toolbar';
 import { BrainRootBar } from './root-bar';
 import { BrainFooterControls } from './footer-controls';
-import { WorldActions } from './world-actions';
 import { matchShortcut, shortcutLabel, type ShortcutAction } from '../shortcuts';
 
 export const VIEW_TYPE = 'obsidian-brain-view';
@@ -29,17 +22,6 @@ export class BrainView extends ItemView {
   private mode: BrainMode = 'mind';
   private mindPanel?: MindMapPanel;
   private mindSettingsButton?: HTMLButtonElement;
-  private mapCanvas?: KnowledgeWorldCanvas;
-  private mapStage?: HTMLElement;
-  private worldPanel?: WorldSettingsPanel;
-  private worldActions?: WorldActions;
-  /** Live configuration preview while the settings drawer is open; only 应用 writes it. */
-  private worldDraft?: WorldThemeConfig;
-  private worldVisits: (string | null)[] = [];
-  private worldVisitCursor = -1;
-  private worldSelections = new Map<string, string | null>();
-  private mapHistory: string[] = [];
-  private mapCursor = -1;
   private graphClickTimer?: number;
   private graphView?: NativeView;
   private canvas: NativeGraphCanvas | undefined;
@@ -69,10 +51,9 @@ export class BrainView extends ItemView {
 
   constructor(leaf: WorkspaceLeaf, private readonly brain: BrainPlugin) { super(leaf); }
   getViewType(): string { return VIEW_TYPE; }
-  getDisplayText(): string { return 'Brain'; }
+  getDisplayText(): string { return 'TheMind'; }
   getIcon(): string { return 'brain-circuit'; }
   async onOpen(): Promise<void> {
-    if (!this.brain.licensed) {this.contentEl.empty(); renderLicense(this.contentEl, this.brain); return;}
     this.closed = false;
     this.contentEl.empty(); this.contentEl.addClass('brain-view');
     this.toolbar = new BrainToolbar(this.contentEl, { vault: this.app.vault.getName(), renderIcon: setIcon, switchMode: graph => this.switchMode(graph), run: action => {
@@ -88,7 +69,7 @@ export class BrainView extends ItemView {
     this.backButton = buttons.back; this.nextButton = buttons.next; this.followButton = buttons.follow;
     this.undoButton = buttons.undo; this.redoButton = buttons.redo;
     const folderButton = this.toolbar.menu.createEl('button', {text: '新建文件夹', cls: 'brain-button'});
-    folderButton.onclick = () => this.newFolder(this.mode === 'map' ? this.mapAttention() ?? VAULT_ROOT : this.focusId ?? VAULT_ROOT);
+    folderButton.onclick = () => this.newFolder(this.focusId ?? VAULT_ROOT);
     const isolatedButton = this.toolbar.menu.createEl('button', {text: '查看孤立笔记', cls: 'brain-button'});
     isolatedButton.onclick = () => {
       const notes = isolatedNotes(this.brain.graph);
@@ -97,7 +78,6 @@ export class BrainView extends ItemView {
     };
     this.rootBar = new BrainRootBar(this.toolbar.rootHost, this.toolbar.menu, {
       home: () => {
-        if (this.mode === 'map') { this.enterMapLevel(this.brain.data.globalRoot ?? this.mapAttention() ?? ''); return; }
         this.switchMode('mind'); if (this.brain.data.globalRoot) this.focus(this.brain.data.globalRoot);
       },
       choose: () => this.brain.chooseGlobalRoot(),
@@ -116,6 +96,20 @@ export class BrainView extends ItemView {
     }
     await this.initializeView();
   }
+  private refreshHistoryButtons(): void {
+    for (const action of ['undo', 'redo'] as const) {
+      const button = action === 'undo' ? this.undoButton : this.redoButton;
+      if (!button) continue;
+      const history = this.brain.relations;
+      const label = (action === 'undo' ? '撤销' : '重做') + '关系变更';
+      if (button.getAttribute('aria-label') !== label) {
+        button.setAttribute('aria-label', label);
+        if (button.lastElementChild) button.lastElementChild.textContent = label;
+      }
+      button.disabled = !(action === 'undo' ? history.canUndo : history.canRedo) || this.busy;
+    }
+  }
+
   private async initializeView(): Promise<void> {
     await this.brain.ensureReady();
     if (this.closed) return;
@@ -136,7 +130,7 @@ export class BrainView extends ItemView {
     if (event.key === 'Escape' && this.mindPanel) {
       event.preventDefault(); event.stopPropagation(); this.closeMindPanel(); return;
     }
-    if ((event.target as HTMLElement).closest('input, textarea, select, [contenteditable=true], .brain-world-settings, .brain-mind-settings')) return;
+    if ((event.target as HTMLElement).closest('input, textarea, select, [contenteditable=true], .brain-mind-settings')) return;
     const action = matchShortcut(event, this.brain.data.settings.shortcuts, Platform.isMacOS);
     if (!action) return;
     event.preventDefault(); event.stopPropagation();
@@ -144,12 +138,6 @@ export class BrainView extends ItemView {
   }
   runShortcut(action: ShortcutAction): void {
     if (this.busy || this.creator) return;
-    if (this.mode === 'map') {
-      if (action === 'fit') {this.mapCanvas?.fit(); return;}
-      if (action === 'zoomIn' || action === 'zoomOut') {this.mapCanvas?.zoom(action === 'zoomIn' ? 1 : -1); return;}
-      if (action === 'open') {const id = this.brain.data.mapSelected; if (id) this.selectMapNote(id, true); return;}
-      if (['parent', 'child', 'jump', 'sibling'].includes(action)) return;
-    }
     switch (action) {
       case 'search': this.search(); break;
       case 'create': this.brain.newNote(this); break;
@@ -177,12 +165,10 @@ export class BrainView extends ItemView {
   }
   /** Zoom and fit are owned by the shared footer, so every mode routes through here. */
   private zoomCanvas(direction: 1 | -1): void {
-    if (this.mode === 'map') this.mapCanvas?.zoom(direction);
-    else this.canvas?.zoom(direction);
+    this.canvas?.zoom(direction);
   }
   private fitCanvas(): void {
-    if (this.mode === 'map') this.mapCanvas?.fit();
-    else this.canvas?.fit();
+    this.canvas?.fit();
   }
   private updateMindSettings(settings: MindMapSettings): void {
     this.brain.data.settings.mindMap = loadMindMapSettings(settings);
@@ -227,7 +213,6 @@ export class BrainView extends ItemView {
     return false;
   }
   focus(id: string, openOuter = true): void {
-    if (this.mode === 'map') {this.revealMapNote(id, openOuter); return;}
     if (this.isOuter(id)) {
       if (openOuter) void this.brain.openNote(id, this.leaf).catch(error => this.brain.report(error));
       return;
@@ -242,18 +227,6 @@ export class BrainView extends ItemView {
     this.saveNavigation(); this.refresh();
   }
   private travel(step: number): void {
-    if (this.mode === 'map') {
-      if (this.worldVisits?.length > 1) {
-        const nextVisit = this.worldVisitCursor + step;
-        if (nextVisit >= 0 && nextVisit < this.worldVisits.length) {this.worldVisitCursor = nextVisit; this.navigateWorld(this.worldVisits[nextVisit]!, false);}
-        return;
-      }
-      let next = this.mapCursor + step;
-      while (next >= 0 && next < this.mapHistory.length && !this.brain.graph.get(this.mapHistory[next]!)) next += step;
-      if (next < 0 || next >= this.mapHistory.length) return;
-      this.mapCursor = next;
-      this.revealMapNote(this.mapHistory[next]!, true, {focus: true}); return;
-    }
     let next = this.cursor + step;
     while (next >= 0 && next < this.history.length && (!this.brain.graph.get(this.history[next]!) || this.isOuter(this.history[next]!))) next += step;
     if (next < 0 || next >= this.history.length) return;
@@ -279,10 +252,8 @@ export class BrainView extends ItemView {
   }
   private render(): void {
     if (this.closed || !this.stage || !this.status) return;
-    if (this.mode === 'map') {this.renderMap(); return;}
     if (this.mode === 'graph') {
-      if (this.undoButton) this.undoButton.disabled = !this.brain.relations.canUndo || this.busy;
-      if (this.redoButton) this.redoButton.disabled = !this.brain.relations.canRedo || this.busy;
+      this.refreshHistoryButtons();
       this.positionSearch(this.graphView?.containerEl); this.graphView?.dataEngine.render(); this.rootBar?.update({path: VAULT_ROOT, title: this.brain.graph.get(VAULT_ROOT)?.title}); this.status.setText(graphStatistics(this.brain.graph)); return;}
     if (this.focusId) this.focusId = this.existingAncestor(this.focusId);
     const root = this.brain.data.globalRoot;
@@ -290,8 +261,7 @@ export class BrainView extends ItemView {
     const path = this.focusId ? paths.get(this.focusId) : undefined;
     this.rootBar?.setPath((path ?? (root ? [root] : [])).map(id => ({id, title: this.brain.graph.get(id)?.title ?? id})), this.focusId, id => this.focus(id));
     this.rootBar?.update({path: root, title: root ? this.brain.graph.get(root)?.title : undefined});
-    this.undoButton!.disabled = !this.brain.relations.canUndo || this.busy;
-    this.redoButton!.disabled = !this.brain.relations.canRedo || this.busy;
+    this.refreshHistoryButtons();
     this.backButton!.disabled = this.cursor <= 0;
     this.nextButton!.disabled = this.cursor >= this.history.length - 1;
     this.followButton!.setAttribute('aria-pressed', String(this.brain.data.settings.followActive));
@@ -355,288 +325,20 @@ export class BrainView extends ItemView {
       issue.onclick = () => this.showInformation(issues.slice(0, 12).join('\n'), 12000);
     }
   }
-  /** Missing or unreadable world data falls back to a fresh default state instead of failing. */
-  private worldState(): KnowledgeWorldState {
-    const data = this.brain.data;
-    if (!data.knowledgeWorld) data.knowledgeWorld = newWorldState();
-    return data.knowledgeWorld;
-  }
-  private worldThemeId(): string { return resolveTheme(this.worldState().theme).id; }
-  /** Saves the camera, positions and expansion of the theme and level on screen. */
-  private saveWorldView(): void {
-    const canvas = this.mapCanvas;
-    if (!canvas || canvas.isPreviewing) return;
-    const state = this.worldState(), level = this.brain.data.mapAttention ?? null;
-    canvas.setLevel(level);
-    state.views[viewKey(this.worldThemeId(), level)] = canvas.getView();
-    this.brain.scheduleSave();
-  }
-  /**
-   * World chrome lives inside the world canvas, stacked under the shared search icon. The top bar
-   * therefore keeps the same components in all three views: root slot, search, modes, more.
-   */
-  private buildWorldActions(): void {
-    const canvas = this.mapCanvas;
-    if (!canvas) return;
-    if (this.worldActions?.element.parentElement !== canvas.element) {
-      this.worldActions?.destroy();
-      this.worldActions = new WorldActions(canvas.element, {
-        renderIcon: setIcon,
-        themes: () => themeOptions(),
-        theme: () => this.worldThemeId(),
-        setTheme: id => this.setWorldTheme(id),
-        settingsOpen: () => !!this.worldPanel?.isOpen,
-        toggleSettings: () => this.toggleWorldPanel(),
-        motionOn: () => this.mapCanvas?.motionOn ?? true,
-        motionLabels: () => {
-          const copy = resolveTheme(this.worldThemeId()).copy;
-          return {on: copy.motionOn, off: copy.motionOff};
-        },
-        // The canvas owns the flag; the shared 外观 · 动效 record stays the saved truth.
-        toggleMotion: () => {this.closeWorldPanel(); this.mapCanvas?.toggleMotion();},
-      });
-    }
-    this.worldActions.update();
-  }
-  private destroyWorldActions(): void {
-    this.worldActions?.destroy(); this.worldActions = undefined;
-  }
-  private setWorldTheme(id: string): void {
-    const state = this.worldState(), next = resolveTheme(id).id;
-    if (state.theme === next) return;
-    this.closeWorldPanel(); this.saveWorldView();
-    setTheme(state, next);
-    this.brain.scheduleSave();
-    this.render();
-  }
-  private worldPanelTargets(): WorldPanelTarget[] {
-    const snapshot = this.mapCanvas?.snapshot;
-    if (!snapshot) return [];
-    return [
-      ...snapshot.groups.map(group => ({id: group.id, title: group.title, kind: 'group' as const})),
-      ...snapshot.notes.map(note => ({id: note.id, title: note.title, kind: 'note' as const})),
-    ];
-  }
-  private toggleWorldPanel(): void {
-    if (this.worldPanel?.isOpen) { this.closeWorldPanel(); return; }
-    const canvas = this.mapCanvas;
-    if (!canvas) return;
-    const theme = resolveTheme(this.worldThemeId()), state = this.worldState();
-    const stored = themeConfig(state, theme.id);
-    canvas.beginPreview();
-    this.worldPanel = new WorldSettingsPanel({
-      mount: canvas.element,
-      theme,
-      config: JSON.parse(JSON.stringify(stored)) as WorldThemeConfig,
-      targets: this.worldPanelTargets(),
-      levelName: levelName(theme, 1),
-      // Live preview only; nothing is written to the knowledge data before 应用.
-      onChange: draft => { this.worldDraft = draft; this.mapCanvas?.applyConfig(draft); },
-      onApply: draft => {
-        this.worldDraft = undefined;
-        this.worldState().themes[theme.id] = draft;
-        const view = canvas.endPreview(true);
-        if (view) this.worldState().views[viewKey(theme.id, this.brain.data.mapAttention)] = view;
-        this.worldPanel?.close();
-        this.worldPanel = undefined;
-        this.brain.scheduleSave();
-        this.render();
-      },
-      onCancel: () => {this.closeWorldPanel();},
-      onRestoreDefaults: () => { /* Reset remains inside the panel draft until applied. */ },
-      onResetLayout: () => {canvas.clearPositions();},
-    });
-    this.worldPanel.open();
-  }
-  private closeWorldPanel(): void {
-    this.mapCanvas?.endPreview(false);
-    this.worldPanel?.close();
-    this.worldPanel = undefined;
-    this.worldDraft = undefined;
-    this.worldActions?.update();
-  }
-  /** The current map level is the central observatory and the top breadcrumb. */
   private existingAncestor(id: string): string {
     while (!this.brain.graph.get(id) && id !== VAULT_ROOT) id = parentPath(id) || VAULT_ROOT;
     return id;
-  }
-  private mapAttention(): string | null {
-    const saved = this.brain.data.mapAttention;
-    if (saved) return this.existingAncestor(saved);
-    const root = this.brain.data.globalRoot;
-    return root && this.brain.graph.get(root) ? root : null;
-  }
-  /** Shortest hierarchy parent: the level where a note becomes a card of its own. */
-  private mapParent(id: string): string | null {
-    const parents = this.brain.graph.parents(id);
-    if (!parents.length) return null;
-    const root = this.brain.data.globalRoot;
-    const paths = root ? rootPaths(this.brain.graph, root) : new Map<string, string[]>();
-    const depth = (path?: string[]) => path ? path.length : Number.MAX_SAFE_INTEGER;
-    return parents.slice().sort((a, b) => depth(paths.get(a)) - depth(paths.get(b)) || (a < b ? -1 : a > b ? 1 : 0))[0]!;
-  }
-  private navigateWorld(id: string | null, record = true): void {
-    if (id && !this.brain.graph.get(id)) return;
-    this.closeWorldPanel();
-    const current = this.brain.data.mapAttention ?? null;
-    this.saveWorldView();
-    this.worldSelections ??= new Map();
-    this.worldSelections.set(viewKey(this.worldThemeId(), current), this.brain.data.mapSelected ?? null);
-    this.worldVisits ??= [];
-    if (record && current !== id) {
-      if (!this.worldVisits.length) {this.worldVisits.push(current); this.worldVisitCursor = 0;}
-      this.worldVisits = this.worldVisits.slice(0, this.worldVisitCursor + 1); this.worldVisits.push(id);
-      if (this.worldVisits.length > 100) this.worldVisits.shift(); this.worldVisitCursor = this.worldVisits.length - 1;
-    }
-    this.brain.data.mapAttention = id;
-    this.brain.data.mapSelected = this.worldSelections.get(viewKey(this.worldThemeId(), id)) ?? null;
-    this.brain.scheduleSave(); this.render();
-  }
-  private enterMapLevel(id: string): void {this.navigateWorld(id);}
-  private openMapCard(id: string): void {this.navigateWorld(id);}
-  private backWorld(): void {
-    if (this.worldVisitCursor > 0) {this.travel(-1); return;}
-    const current = this.mapAttention();
-    if (current) this.navigateWorld(this.mapParent(current) ?? this.brain.data.globalRoot);
-  }
-  /**
-   * Selects a note from any entry point. When the note does not live in the current level the map
-   * switches to the level that contains it, so search, the context menu and file-open follow all
-   * land somewhere visible.
-   */
-  private revealMapNote(id: string, open: boolean, options: {focus?: boolean} = {}): void {
-    if (!this.brain.graph.get(id)) return;
-    const attention = this.mapAttention();
-    const visible = id === attention || !!this.mapCanvas?.drawnNotes.has(id);
-    let dirty = false;
-    if (!visible) {
-      const parent = this.mapParent(id);
-      if (parent !== attention) {this.navigateWorld(parent); dirty = true;}
-    }
-    const changed = this.brain.data.mapSelected !== id;
-    this.brain.data.mapSelected = id;
-    if (changed) {
-      this.mapHistory = (this.mapHistory ?? []).slice(0, (this.mapCursor ?? -1) + 1); this.mapHistory.push(id);
-      if (this.mapHistory.length > 100) this.mapHistory.shift(); this.mapCursor = this.mapHistory.length - 1;
-      dirty = true;
-    }
-    if (dirty) {this.brain.scheduleSave(); this.render();}
-    if (options.focus) {if (!this.mapCanvas?.locate(id)) this.mapCanvas?.fit();}
-    if (open) void this.brain.openMapNote(id, this.leaf).catch(error => this.brain.report(error));
-  }
-  private selectMapNote(id: string, open: boolean): void {
-    if (!this.brain.graph.get(id)) return;
-    const changed = this.brain.data.mapSelected !== id;
-    this.brain.data.mapSelected = id;
-    if (changed) {
-      this.mapHistory = (this.mapHistory ?? []).slice(0, (this.mapCursor ?? -1) + 1); this.mapHistory.push(id);
-      if (this.mapHistory.length > 100) this.mapHistory.shift(); this.mapCursor = this.mapHistory.length - 1;
-      this.brain.scheduleSave(); this.render();
-    }
-    if (open) void this.brain.openMapNote(id, this.leaf).catch(error => this.brain.report(error));
-  }
-  private renderMap(): void {
-    if (!this.stage || !this.status) return;
-    if (!this.mapStage) this.mapStage = this.contentEl.createDiv({cls: 'brain-stage brain-map-stage'});
-    // Keep the live WebGL canvas connected when changing the attention note.
-    if (this.mapStage.nextElementSibling !== this.status) this.status.before(this.mapStage);
-    const selected = this.brain.data.mapSelected && this.brain.graph.get(this.brain.data.mapSelected) ? this.brain.data.mapSelected : null;
-    if (this.brain.data.mapSelected !== selected) this.brain.data.mapSelected = selected;
-    this.followButton?.setAttribute('aria-pressed', String(this.brain.data.settings.followActive));
-    if (this.undoButton) this.undoButton.disabled = !this.brain.relations.canUndo || this.busy;
-    if (this.redoButton) this.redoButton.disabled = !this.brain.relations.canRedo || this.busy;
-    if (this.backButton) this.backButton.disabled = this.mapCursor <= 0;
-    if (this.nextButton) this.nextButton.disabled = this.mapCursor >= this.mapHistory.length - 1;
-    const attention = this.mapAttention();
-    if (this.brain.data.mapAttention !== attention) {this.brain.data.mapAttention = attention; this.brain.scheduleSave();}
-    this.syncMapRootBar(attention);
-    if (!this.brain.graph.all().length) {
-      this.closeWorldPanel();
-      this.destroyWorldActions();
-      this.mapCanvas?.destroy(); this.mapCanvas = undefined; this.toolbar?.restoreSearch(); this.mapStage.empty();
-      const empty = this.mapStage.createDiv({cls: 'brain-empty'});
-      empty.createEl('h2', {text: '从一个想法开始'});
-      empty.createEl('button', {text: '新建笔记', cls: 'mod-cta'}).onclick = () => this.brain.newNote(this);
-      this.status.empty(); this.status.createSpan({text: '知识世界'});
-      return;
-    }
-    if (!this.mapCanvas) {
-      this.mapStage.empty();
-      try {
-        const state = this.worldState(), themeId = this.worldThemeId();
-        this.mapCanvas = new KnowledgeWorldCanvas(this.mapStage, {
-          select: id => this.selectMapNote(id, false),
-          open: id => this.selectMapNote(id, true),
-          clear: () => {this.brain.data.mapSelected = null; this.brain.scheduleSave();},
-          back: () => this.backWorld(),
-          edit: id => {void this.brain.editNote(id, this.leaf).catch(error => this.brain.report(error));},
-          context: (id, event) => this.context(id, event),
-          enter: id => this.openMapCard(id),
-          save: () => this.saveWorldView(),
-          onExpanded: () => this.renderMap(),
-          error: message => this.showInformation(`知识世界绘制失败：${message}`, 12000),
-          onZoom: percent => this.footer?.setZoom(percent),
-          motion: on => {themeConfig(state, this.worldThemeId()).appearance.motion = on; this.brain.scheduleSave();},
-          icon: setIcon,
-        }, {budget: this.brain.data.settings.maxNodes}, themeId,
-          JSON.parse(JSON.stringify(themeConfig(state, themeId))) as WorldThemeConfig);
-      } catch (error) {
-        this.mapStage.empty();
-        const unavailable = this.mapStage.createDiv({cls: 'brain-empty'});
-        unavailable.createEl('h2', {text: '知识世界暂不可用'});
-        unavailable.createEl('p', {text: error instanceof Error ? error.message : String(error)});
-        unavailable.createEl('button', {text: '重试'}).onclick = () => this.renderMap();
-        return;
-      }
-    }
-    this.buildWorldActions();
-    const theme = resolveTheme(this.worldThemeId());
-    this.mapCanvas.setBudget(this.brain.data.settings.maxNodes);
-    this.positionSearch(this.mapCanvas?.element);
-    this.mapCanvas.setLevel(attention ?? null);
-    const built = buildKnowledgeSnapshot(this.brain.graph, {attention, root: this.brain.data.globalRoot, selected},
-      {expanded: this.mapCanvas.expanded, budget: this.brain.data.settings.maxNodes});
-    this.mapCanvas.setLevel(attention ?? null);
-    this.mapCanvas.render(built.snapshot, this.brain.data.mapSelected ?? undefined,
-      {state: this.worldState(), themeId: theme.id, level: attention ?? null});
-    if (this.worldDraft) this.mapCanvas.applyConfig(this.worldDraft);
-    const scope = attention ? this.brain.graph.get(attention)?.title ?? attention : '全部知识';
-    const stats = built.snapshot.stats;
-    const counts = stats.hidden > 0
-      ? `显示 ${stats.drawn} / ${stats.total} 个节点 · 另有 ${stats.hidden} 个可展开`
-      : `${stats.total} 个节点`;
-    this.status.empty();
-    this.status.createSpan({text: `${scope} · ${stats.groups} 个${levelName(theme, 1)} · ${counts} · ${graphStatistics(this.brain.graph)}`});
   }
   private switchMode(mode: BrainMode): void {
     this.closeMindPanel();
     this.mindSettingsButton?.remove(); this.mindSettingsButton = undefined;
     if (!this.stage) return;
     this.closeCreator();
-    this.closeWorldPanel();
     // Search is normally moved into the native graph; rescue it before releasing that surface.
     this.toolbar?.restoreSearch();
     this.captureLayout();
     if (mode === 'graph') {this.canvas?.destroy(); this.canvas = undefined; this.displayedFocus = null;}
-    this.destroyWorldActions();
-    this.mapCanvas?.destroy(); this.mapCanvas = undefined;
-    this.mapStage?.remove(); this.mapStage = undefined;
     this.mode = mode;
-    this.contentEl.classList.toggle('is-knowledge-map', mode === 'map');
-    if (mode === 'map') {
-      this.canvas?.destroy(); this.canvas = undefined; this.displayedFocus = null;
-      if (this.graphView) {this.graphView.unload(); void (this.graphView as unknown as {onClose(): Promise<void>}).onClose(); this.graphView.containerEl.remove(); this.graphView = undefined;}
-      this.contentEl.classList.remove('is-full-graph'); this.stage.hidden = true;
-      this.toolbar?.setMode(mode); this.render();
-      if (!this.brain.data.mapAttention || !this.brain.graph.get(this.brain.data.mapAttention)) {
-        this.brain.data.mapAttention = this.brain.data.globalRoot ?? null;
-        this.brain.scheduleSave(); this.render();
-      }
-      const id = this.brain.data.mapSelected ?? this.focusId;
-      if (!this.mapHistory.length && id) {this.mapHistory = [id]; this.mapCursor = 0;}
-      if (id) this.revealMapNote(id, true);
-      return;
-    }
     const graph = mode === 'graph';
     if (!graph && this.graphView) {
       this.graphView.unload(); void (this.graphView as unknown as {onClose(): Promise<void>}).onClose();
@@ -708,31 +410,10 @@ export class BrainView extends ItemView {
       if (search.parentElement !== controls.parentElement || search.nextElementSibling !== controls) controls.before(search);
     } else if (search.parentElement !== host) host.prepend(search);
   }
-  /**
-   * The map draws neither the attention note nor the root, so the shared top bar carries the level
-   * path: ancestors switch level, the trailing chip selects the attention note itself.
-   */
-  private syncMapRootBar(attention: string | null): void {
-    const root = this.brain.data.globalRoot;
-    const paths = rootPaths(this.brain.graph, root);
-    const path = attention ? paths.get(attention) : undefined;
-    const items = (path ?? (root && this.brain.graph.get(root) ? [root] : []))
-      .map(id => ({id, title: this.brain.graph.get(id)?.title ?? id}));
-    if (attention && !items.some(item => item.id === attention)) {
-      items.push({id: attention, title: this.brain.graph.get(attention)!.title});
-    }
-    this.rootBar?.setPath(items, attention, id => {
-      if (id === attention) {this.revealMapNote(id, true); return;}
-      this.enterMapLevel(id);
-    });
-    this.rootBar?.update({path: root, title: root ? this.brain.graph.get(root)?.title : undefined});
-  }
   private search(items = this.brain.graph.all(), placeholder?: string): void { new NotePicker(this.app, items, id => {
-    if (this.mode === 'map') this.revealMapNote(id, false, {focus: true});
-    else this.focus(id);
+    this.focus(id);
   }, placeholder).open(); }
   selectNote(id: string): void {
-    if (this.mode === 'map') {this.selectMapNote(id, false); return;}
     this.focus(id, false);
     this.selectedNoteId = id;
     this.render();
@@ -747,7 +428,7 @@ export class BrainView extends ItemView {
       : [];
     if (kind === 'sibling' && !parents.length) { this.showInformation('请先为起点笔记建立父级，再整理同级。', 4000); return; }
     const rect = this.stage!.getBoundingClientRect();
-    this.creator = new NodeCreator(this.mode === 'map' ? this.mapStage! : this.mode === 'graph' ? this.graphView!.containerEl : this.stage!, {
+    this.creator = new NodeCreator(this.mode === 'graph' ? this.graphView!.containerEl : this.stage!, {
       anchor: { x: point.x - rect.left, y: point.y - rect.top },
       sourceTitle: this.brain.graph.get(source)?.title ?? source,
       kind,
@@ -826,8 +507,8 @@ export class BrainView extends ItemView {
     const menu = new Menu();
     if (node.kind !== 'note') {
       menu.addItem(item => item.setTitle('进入文件夹').setIcon('folder-open').onClick(() => {
-        if (this.mode === 'map') this.navigateWorld(id);
-        else {if (this.mode === 'graph') this.switchMode('mind'); this.focus(id);}
+        if (this.mode === 'graph') this.switchMode('mind');
+        this.focus(id);
       }));
       menu.addItem(item => item.setTitle('新建文件夹').setIcon('folder-plus').onClick(() => this.newFolder(id)));
     }
@@ -836,7 +517,7 @@ export class BrainView extends ItemView {
     }));
     if (node.notePath || !node.kind) {
       menu.addItem(item => item.setTitle('打开笔记').setIcon('file-text').onClick(() => {
-        if (this.mode === 'map') this.revealMapNote(id, true); else void this.brain.openNote(id, this.leaf).catch(error => this.brain.report(error));
+        void this.brain.openNote(id, this.leaf).catch(error => this.brain.report(error));
       }));
       menu.addItem(item => item.setTitle('编辑笔记').setIcon('pencil').onClick(() => {void this.brain.editNote(id, this.leaf).catch(error => this.brain.report(error));}));
       menu.addItem(item => item.setTitle('添加跳转关联…').setIcon('link').onClick(() => {
@@ -874,9 +555,7 @@ export class BrainView extends ItemView {
     this.busy = true; this.closeCreator(); this.refresh();
     try {
       await this.brain.deleteNote(id);
-      removeWorldRefs(this.brain.data.knowledgeWorld, path => !this.brain.graph.get(path));
       if (this.selectedNoteId === id) this.selectedNoteId = undefined;
-      if (this.brain.data.mapAttention === id) this.brain.data.mapAttention = this.brain.data.globalRoot ?? null;
       if (this.focusId === id) {
         this.focusId = null;
         const next = this.brain.data.globalRoot ?? this.brain.graph.all()[0]?.id;
@@ -890,28 +569,16 @@ export class BrainView extends ItemView {
     finally { this.busy = false; this.refresh(); }
   }
   handleRename(from: string, to: string): void {
-    const savedMap = this.brain.data.mapLayout;
-    this.mapCanvas?.destroy(); this.mapCanvas = undefined; this.toolbar?.restoreSearch();
-    this.destroyWorldActions();
-    this.closeWorldPanel();
-    this.brain.data.mapLayout = savedMap;
     const map = (path: string) => path === from || path.startsWith(`${from}/`) ? to + path.slice(from.length) : path;
-    renameWorldRefs(this.brain.data.knowledgeWorld, map);
     if (this.focusId) this.focusId = map(this.focusId);
     if (this.displayedFocus) this.displayedFocus = map(this.displayedFocus);
     if (this.selectedNoteId) this.selectedNoteId = map(this.selectedNoteId);
-    if (this.brain.data.mapAttention) this.brain.data.mapAttention = map(this.brain.data.mapAttention);
-    this.mapHistory = this.mapHistory?.map(map) ?? [];
     this.history = this.history.map(map);
   }
   dispose(): void {
     // A restored activation-only view never loaded navigation; do not overwrite saved layouts.
-    if (!this.brain.licensed) {this.closed = true; return;}
     this.closeMindPanel();
     this.mindSettingsButton?.remove(); this.mindSettingsButton = undefined;
-    this.closeWorldPanel();
-    this.destroyWorldActions();
-    this.mapCanvas?.destroy(); this.mapCanvas = undefined;
     this.contentEl.win.clearTimeout(this.graphClickTimer);
     this.rootBar?.destroy();
     this.contentEl.win.clearTimeout(this.informationTimer);
