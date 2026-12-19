@@ -5,7 +5,8 @@ import {loadMindMapSettings, type MindMapSettings} from '../mind-map-settings';
 import {MindMapPanel} from './mind-map-panel';
 import { assertNativeView, type NativeRegistry, type NativeView } from './native-graph/types';
 import { graphStatistics, isolatedNotes } from './statistics';
-import { ItemView, Menu, Platform, setIcon, stringifyYaml, type WorkspaceLeaf } from 'obsidian';
+import { ItemView, Menu, Platform, setIcon, stringifyYaml, getFrontMatterInfo, TFile, type WorkspaceLeaf } from 'obsidian';
+import type {WorldCanvas} from './world';
 import type BrainPlugin from '../main';
 import type { GraphEdge, LayoutState, Neighborhood, Point, RelationKind, RelationRequest } from '../model/types';
 import { NativeGraphCanvas } from './native-graph';
@@ -24,6 +25,10 @@ export class BrainView extends ItemView {
   private mindSettingsButton?: HTMLButtonElement;
   private graphClickTimer?: number;
   private graphView?: NativeView;
+  private world?: WorldCanvas;
+  private worldLoad = 0;
+  private worldLoading = false;
+  private worldFailed = false;
   private canvas: NativeGraphCanvas | undefined;
   private information?: HTMLElement;
   private informationTimer?: number;
@@ -57,7 +62,7 @@ export class BrainView extends ItemView {
     this.closed = false;
     this.contentEl.empty(); this.contentEl.addClass('brain-view');
     this.toolbar = new BrainToolbar(this.contentEl, { vault: this.app.vault.getName(), renderIcon: setIcon, switchMode: graph => this.switchMode(graph), run: action => {
-      if (action === 'back' || action === 'next') this.travel(action === 'back' ? -1 : 1);
+      if (action === 'back' || action === 'next') this.runShortcut(action);
       else if (action === 'search') this.search();
       else if (action === 'create') this.brain.newNote(this);
       else if (action === 'follow') {
@@ -78,6 +83,7 @@ export class BrainView extends ItemView {
     };
     this.rootBar = new BrainRootBar(this.toolbar.rootHost, this.toolbar.menu, {
       home: () => {
+        if (this.mode === 'world') {this.world?.go(VAULT_ROOT);return;}
         this.switchMode('mind'); if (this.brain.data.globalRoot) this.focus(this.brain.data.globalRoot);
       },
       choose: () => this.brain.chooseGlobalRoot(),
@@ -138,6 +144,11 @@ export class BrainView extends ItemView {
   }
   runShortcut(action: ShortcutAction): void {
     if (this.busy || this.creator) return;
+    if (this.mode === 'world') {
+      if (action === 'back' || action === 'next') {this.world?.travel(action === 'back' ? -1 : 1);return;}
+      if (action === 'home' || action === 'fit') {this.world?.go(VAULT_ROOT);return;}
+      if (action === 'open') {this.world?.open();return;}
+    }
     switch (action) {
       case 'search': this.search(); break;
       case 'create': this.brain.newNote(this); break;
@@ -165,9 +176,11 @@ export class BrainView extends ItemView {
   }
   /** Zoom and fit are owned by the shared footer, so every mode routes through here. */
   private zoomCanvas(direction: 1 | -1): void {
+    if (this.mode === 'world') {this.world?.zoom(direction);return;}
     this.canvas?.zoom(direction);
   }
   private fitCanvas(): void {
+    if (this.mode === 'world') {this.world?.go(VAULT_ROOT);return;}
     this.canvas?.fit();
   }
   private updateMindSettings(settings: MindMapSettings): void {
@@ -213,6 +226,7 @@ export class BrainView extends ItemView {
     return false;
   }
   focus(id: string, openOuter = true): void {
+    if (this.mode === 'world') {this.world?.go(id);return;}
     if (this.isOuter(id)) {
       if (openOuter) void this.brain.openNote(id, this.leaf).catch(error => this.brain.report(error));
       return;
@@ -252,6 +266,13 @@ export class BrainView extends ItemView {
   }
   private render(): void {
     if (this.closed || !this.stage || !this.status) return;
+    if (this.mode === 'world') {
+      this.refreshHistoryButtons();
+      this.followButton?.setAttribute('aria-pressed', String(this.brain.data.settings.followActive));
+      if (this.world) this.world.update(this.brain.graph.all());
+      else if (!this.worldLoading && !this.worldFailed && this.unsubscribe) void this.loadWorld(this.stage);
+      return;
+    }
     if (this.mode === 'graph') {
       this.refreshHistoryButtons();
       this.positionSearch(this.graphView?.containerEl); this.graphView?.dataEngine.render(); this.rootBar?.update({path: VAULT_ROOT, title: this.brain.graph.get(VAULT_ROOT)?.title}); this.status.setText(graphStatistics(this.brain.graph)); return;}
@@ -329,7 +350,53 @@ export class BrainView extends ItemView {
     while (!this.brain.graph.get(id) && id !== VAULT_ROOT) id = parentPath(id) || VAULT_ROOT;
     return id;
   }
+  private unloadWorld(): void {
+    this.worldLoad++; this.worldLoading = false;
+    this.world?.destroy(); this.world = undefined;
+    this.worldFailed = false;
+  }
+  private worldError(stage: HTMLElement, error: unknown): void {
+    this.unloadWorld(); this.worldFailed = true;
+    console.error('TheMind 3D', error);
+    stage.empty();
+    const msg = stage.createDiv({cls:'brain-empty'});
+    msg.createEl('h2',{text:'知识世界暂时无法显示'});
+    msg.createEl('p',{text:'请检查图形加速是否可用，或返回思维导图继续浏览。'});
+    msg.createEl('button',{text:'重试'}).onclick = () => {this.worldFailed=false; this.render();};
+    msg.createEl('button',{text:'返回思维导图'}).onclick = () => this.switchMode('mind');
+    this.status?.setText('3D 视图未启动');
+  }
+  private async loadWorld(stage: HTMLElement): Promise<void> {
+    const token = ++this.worldLoad;
+    this.worldLoading = true;
+    stage.empty(); this.status?.setText('正在布局知识星群…');
+    try {
+      const {WorldCanvas} = await import('./world');
+      if (token !== this.worldLoad || this.closed) return;
+      this.world = new WorldCanvas(stage, {
+        open: id => this.brain.openNote(id,this.leaf).catch(err => this.brain.report(err)),
+        excerpt: async id => {
+          const file = this.app.vault.getAbstractFileByPath(id);
+          if (!(file instanceof TFile)) return '';
+          const raw = await this.app.vault.cachedRead(file);
+          return raw.slice(getFrontMatterInfo(raw).contentStart).replace(/^#+\s*[^\n]*\n/, '').replace(/\s+/g,' ').trim().slice(0,128);
+        },
+        report: message => this.showInformation(message),
+        status: (text,back,next) => {
+          this.status?.setText(text); this.backButton!.disabled = !back; this.nextButton!.disabled = !next;
+        },
+        zoom: percent => this.footer?.setZoom(percent),
+        fallback: () => this.worldError(stage, 'WebGL context lost'),
+        create: () => this.brain.newNote(this),
+      });
+      this.world.update(this.brain.graph.all());
+    } catch(error) {if(token===this.worldLoad) this.worldError(stage,error);}
+    finally {if(token===this.worldLoad)this.worldLoading=false;}
+  }
   private switchMode(mode: BrainMode): void {
+    if(this.mode === 'world' && mode === 'world') {this.world?.go(VAULT_ROOT);return;}
+    if(this.mode === 'world') {this.unloadWorld(); this.stage?.empty();}
+    this.contentEl.win.clearTimeout(this.graphClickTimer);
     this.closeMindPanel();
     this.mindSettingsButton?.remove(); this.mindSettingsButton = undefined;
     if (!this.stage) return;
@@ -337,7 +404,7 @@ export class BrainView extends ItemView {
     // Search is normally moved into the native graph; rescue it before releasing that surface.
     this.toolbar?.restoreSearch();
     this.captureLayout();
-    if (mode === 'graph') {this.canvas?.destroy(); this.canvas = undefined; this.displayedFocus = null;}
+    if (mode !== 'mind') {this.canvas?.destroy(); this.canvas = undefined; this.displayedFocus = null;}
     this.mode = mode;
     const graph = mode === 'graph';
     if (!graph && this.graphView) {
@@ -371,8 +438,13 @@ export class BrainView extends ItemView {
           else this.graphClickTimer = this.contentEl.win.setTimeout(() => {this.focusId = id; void this.brain.openNote(id, this.leaf).catch(error => this.brain.report(error));}, 250);
         };
       }
-      this.contentEl.classList.toggle('is-full-graph', mode !== 'mind');
-      this.stage.hidden = mode !== 'mind';
+      this.contentEl.classList.toggle('is-full-graph', graph);
+      this.contentEl.classList.toggle('is-world', mode === 'world');
+      this.stage.hidden = graph;
+      if (mode === 'world') {
+        this.rootBar?.setPath([],null,()=>{});
+        this.rootBar?.update({path: VAULT_ROOT, title: this.brain.graph.get(VAULT_ROOT)?.title});
+      }
       if (this.graphView) {
         this.graphView.containerEl.hidden = !graph;
         if (graph) { this.graphView.renderer.onResize(); this.graphView.dataEngine.render(); }
@@ -382,6 +454,11 @@ export class BrainView extends ItemView {
       this.render();
     } catch (error) {
       this.graphView?.unload(); this.graphView?.containerEl.remove(); this.graphView = undefined;
+      if (mode === 'graph') {
+        this.mode = 'mind';
+        this.contentEl.classList.remove('is-full-graph','is-world');
+        this.stage.hidden = false; this.toolbar?.setMode('mind'); this.render();
+      }
       this.showInformation(error instanceof Error ? error.message : String(error));
     }
   }
@@ -412,8 +489,9 @@ export class BrainView extends ItemView {
   }
   private search(items = this.brain.graph.all(), placeholder?: string): void { new NotePicker(this.app, items, id => {
     this.focus(id);
-  }, placeholder).open(); }
+  }, placeholder, this.mode === 'world').open(); }
   selectNote(id: string): void {
+    if (this.mode === 'world') {this.world?.go(id);return;}
     this.focus(id, false);
     this.selectedNoteId = id;
     this.render();
@@ -569,6 +647,7 @@ export class BrainView extends ItemView {
     finally { this.busy = false; this.refresh(); }
   }
   handleRename(from: string, to: string): void {
+    this.world?.rename(from,to);
     const map = (path: string) => path === from || path.startsWith(`${from}/`) ? to + path.slice(from.length) : path;
     if (this.focusId) this.focusId = map(this.focusId);
     if (this.displayedFocus) this.displayedFocus = map(this.displayedFocus);
@@ -576,6 +655,7 @@ export class BrainView extends ItemView {
     this.history = this.history.map(map);
   }
   dispose(): void {
+    this.unloadWorld();
     // A restored activation-only view never loaded navigation; do not overwrite saved layouts.
     this.closeMindPanel();
     this.mindSettingsButton?.remove(); this.mindSettingsButton = undefined;

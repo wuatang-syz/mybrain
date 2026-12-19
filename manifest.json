@@ -1,9 +1,9 @@
 {
   "id": "themind",
   "name": "TheMind",
-  "version": "0.3.0",
+  "version": "0.4.4",
   "minAppVersion": "1.8.7",
-  "description": "Explore folders and linked notes in a mind map or relationship graph, and organize files directly from the graph.",
+  "description": "Explore notes and folders in a 3D knowledge world, mind map or relationship graph.",
   "author": "Obsidian Brain contributors",
   "isDesktopOnly": true
 }

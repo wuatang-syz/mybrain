@@ -1,12 +1,5 @@
 node_modules/
-main.js
-main.js.map
 dist/
-.preview/
-coverage/
-test-results/
 .cache/
-*.pem
-*.key
-*.license
-commerce-private/
+main.js
+*.log

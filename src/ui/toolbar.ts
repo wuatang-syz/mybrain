@@ -1,4 +1,4 @@
-export type BrainMode = 'mind' | 'graph';
+export type BrainMode = 'mind' | 'graph' | 'world';
 export type ToolbarAction = 'back' | 'next' | 'search' | 'create' | 'follow' | 'undo' | 'redo';
 export interface ToolbarOptions {
   vault: string;
@@ -41,7 +41,7 @@ export class BrainToolbar {
     button(this.element, 'search', '搜索笔记', 'search').classList.add('brain-search');
     if (options.switchMode) {
       const modes = doc.createElement('div'); modes.className = 'brain-modes';
-      for (const [label, graph] of [['思维导图', 'mind'], ['关系图谱', 'graph']] as const) {
+      for (const [label, graph] of [['思维导图', 'mind'], ['关系图谱', 'graph'], ['知识世界', 'world']] as const) {
         const mode = doc.createElement('button'); mode.type = 'button'; mode.className = 'brain-button'; mode.textContent = label;
         mode.setAttribute('aria-pressed', String(graph === 'mind'));
         mode.onclick = () => options.switchMode?.(graph);

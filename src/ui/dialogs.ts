@@ -5,14 +5,18 @@ import type { GraphNode, NoteRecord, RelationKind } from '../model/types';
 
 export class NotePicker extends FuzzySuggestModal<Pick<NoteRecord, 'id' | 'title'>> {
   constructor(app: App, private readonly items: Pick<NoteRecord, 'id' | 'title'>[], private readonly choose: (id: string) => void,
-    placeholder = '搜索笔记标题或路径…') { super(app); this.setPlaceholder(placeholder); }
+    placeholder = '搜索笔记标题或路径…', private readonly showType = false) { super(app); this.setPlaceholder(placeholder); }
   getItems(): Pick<NoteRecord, 'id' | 'title'>[] { return this.items; }
   getItemText(item: Pick<NoteRecord, 'id' | 'title'>): string { return `${item.title}  ${item.id}`; }
   renderSuggestion(match: FuzzyMatch<Pick<NoteRecord, 'id' | 'title'>>, element: HTMLElement): void {
     const item = match.item;
     element.createDiv({text: item.title, cls: 'brain-picker-title'});
     const folder = item.id.includes('/') ? item.id.slice(0, item.id.lastIndexOf('/')) : '';
-    if (folder) element.createDiv({text: folder, cls: 'brain-picker-folder'});
+    if (this.showType) {
+      const kind = (item as Partial<NoteRecord>).kind;
+      const prefix = kind === 'root' ? '全景' : kind === 'folder' ? '文件夹' : '笔记';
+      element.createDiv({text: prefix + ' · ' + item.id, cls: 'brain-picker-folder'});
+    } else if (folder) element.createDiv({text: folder, cls: 'brain-picker-folder'});
     element.title = item.id;
   }
   onChooseItem(item: Pick<NoteRecord, 'id' | 'title'>): void { this.choose(item.id); }
