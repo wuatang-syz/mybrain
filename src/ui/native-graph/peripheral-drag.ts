@@ -36,7 +36,9 @@ export class PeripheralDrag {
       target.addEventListener(type, callback, true);
       this.cleanups.push(() => target.removeEventListener(type, callback, true));
     };
-    listen(host.renderer.interactiveEl, 'pointerdown', event => this.start(event as PointerEvent));
+    listen(this.win, 'pointerdown', event => {
+      if (event.target === host.renderer.interactiveEl) this.start(event as PointerEvent);
+    });
     listen(this.win, 'pointermove', event => this.move(event as PointerEvent));
     listen(this.win, 'pointerup', event => this.end(event as PointerEvent));
     listen(this.win, 'pointercancel', event => {if ((event as PointerEvent).pointerId === this.gesture?.pointer) this.cancel();});

@@ -73,6 +73,7 @@ export class Scene {
     for (const node of snapshot.nodes) {
       const element = doc.createElement('div');
       element.className = `brain-node brain-node-${node.zone}`;
+      if (node.zone === 'outer' && node.notePath) element.classList.add('is-unfiled');
       element.dataset.nodeId = node.id;
       if (snapshot.root === node.id) element.classList.add('is-global-root');
       const shared = node.groupParents.map(id => snapshot.parents.find(parent => parent.id === id)?.title ?? id);

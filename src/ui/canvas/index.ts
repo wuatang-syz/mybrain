@@ -3,6 +3,7 @@ import { computeLayout, nodeSize, type GroupToggle } from './layout';
 import { foldGroups } from './groups';
 import { portKinds, portPoint, portRequest, readPort, type Port, type PortSide } from './ports';
 import { Scene } from './scene';
+import {filingFolder, filingRequest} from './isolated';
 
 interface Gesture { type: 'node' | 'connect' | 'pan'; id?: string; side?: PortSide; pointerId: number; start: Point; original: Point; active: boolean }
 const pointOf = (event: MouseEvent): Point => ({ x: event.clientX, y: event.clientY });
@@ -47,8 +48,6 @@ export class GraphCanvas {
   private destroyed = false;
   private pending?: { snapshot: Neighborhood; state?: LayoutState };
   private pendingTimer = 0;
-  private clickTimer = 0;
-  private clickId?: string;
   private readonly zoomValue: HTMLButtonElement;
 
   constructor(container: HTMLElement, private readonly callbacks: CanvasCallbacks) {
@@ -112,7 +111,7 @@ export class GraphCanvas {
     if (this.destroyed) return;
     // Metadata events can arrive while the pointer is down. Keep the exact DOM and
     // coordinates the user grabbed, then apply the most recent snapshot on release.
-    if (this.gesture || this.keyboardSource || this.clickId) { this.pending = { snapshot, state }; return; }
+    if (this.gesture || this.keyboardSource) { this.pending = { snapshot, state }; return; }
     this.pending = undefined;
     this.stopAnimation();
     const initial = !this.snapshot;
@@ -189,7 +188,6 @@ export class GraphCanvas {
     this.destroyed = true;
     this.pending = undefined;
     this.win.clearTimeout(this.pendingTimer);
-    this.clearClick();
     this.cancel();
     this.stopAnimation();
     this.observer?.disconnect();
@@ -259,8 +257,9 @@ export class GraphCanvas {
     if (action === 'open') return;
     if (id && this.positions[id]) {
       if (this.keyboardSource) return;
-      const type = action === 'connect' ? 'connect' : 'node';
-      this.gesture = { type, id, side: readPort(element ?? null)?.side ?? (action === 'connect' ? 'right' : undefined), pointerId: event.pointerId, start: pointOf(event), original: { ...this.positions[id] }, active: false };
+      const record = this.nodes.get(id);
+      const type = action === 'connect' || (record?.zone === 'outer' && record.notePath) ? 'connect' : 'node';
+      this.gesture = { type, id, side: readPort(element ?? null)?.side ?? (type === 'connect' ? 'right' : undefined), pointerId: event.pointerId, start: pointOf(event), original: { ...this.positions[id] }, active: false };
     } else {
       this.gesture = { type: 'pan', pointerId: event.pointerId, start: pointOf(event), original: { x: this.viewport.x, y: this.viewport.y }, active: false };
     }
@@ -273,7 +272,6 @@ export class GraphCanvas {
     const delta = { x: event.clientX - gesture.start.x, y: event.clientY - gesture.start.y };
     if (!gesture.active && Math.hypot(delta.x, delta.y) < 6) return;
     if (!gesture.active) {
-      this.clearClick();
       gesture.active = true;
       this.stopAnimation();
       this.element.classList.add('is-dragging');
@@ -291,7 +289,8 @@ export class GraphCanvas {
     const point = this.worldPoint(pointOf(event));
     if (gesture.type === 'connect') {
       const target = this.portAt(event);
-      const request = portRequest(gesture.id!, target, this.nodes);
+      const filing = this.filingAt(gesture.id!, event);
+      const request = filing ?? portRequest(gesture.id!, target, this.nodes);
       for (const gate of this.element.querySelectorAll('.is-port-target')) gate.classList.remove('is-port-target');
       if (request && target) this.scene.nodes.get(target.id)?.querySelector(`[data-port="${target.side}"]`)?.classList.add('is-port-target');
       this.scene.connect(this.connectionPoint({id: gesture.id!, side: gesture.side!}),
@@ -299,6 +298,7 @@ export class GraphCanvas {
         gesture.side, request ? target?.side : undefined);
       this.hint.textContent = request ? `「${this.nodes.get(request.target)?.title}」 → 「${this.nodes.get(request.focus)?.title}」 · ${{parent: '父级', child: '子级', jump: '跳转关联', sibling: '同级'}[request.kind]}` : '';
       const create = this.portCreation(gesture, event);
+      if (filing) this.hint.textContent = `移入「${filingFolder(filing)}」 · Esc 取消`;
       if (!request && create) this.hint.textContent = createPreview(this.nodes.get(create.source)!.title, create.kind);
       return;
     }
@@ -312,12 +312,12 @@ export class GraphCanvas {
     if (!gesture.active) {
       this.gesture = undefined;
       // Preserve the click target until the browser dispatches its following click.
-      this.pendingTimer = this.win.setTimeout(() => { if (!this.gesture && !this.keyboardSource && !this.clickId) this.flushPending(); }, 0);
+      this.pendingTimer = this.win.setTimeout(() => { if (!this.gesture && !this.keyboardSource) this.flushPending(); }, 0);
       return;
     }
     this.ignoreClickUntil = Date.now() + 120;
     this.pointerMove(event);
-    const request = gesture.type === 'connect' ? portRequest(gesture.id!, this.portAt(event), this.nodes) : undefined;
+    const request = gesture.type === 'connect' ? this.filingAt(gesture.id!, event) ?? portRequest(gesture.id!, this.portAt(event), this.nodes) : undefined;
     if (gesture.type === 'node' && gesture.id) {
       if (this.nodes.get(gesture.id)?.zone !== 'outer') this.positions[gesture.id] = gesture.original;
       else {this.pinned.add(gesture.id); this.remembered[gesture.id] = {...this.positions[gesture.id]!};}
@@ -340,6 +340,12 @@ export class GraphCanvas {
     for (const gate of this.element.querySelectorAll('.is-port-target')) gate.classList.remove('is-port-target');
     this.hint.textContent = '';
   }
+  private filingAt(source: string, event: MouseEvent) {
+    const element = this.element.ownerDocument.elementFromPoint?.(event.clientX, event.clientY) ?? eventElement(event);
+    const id = element?.closest<HTMLElement>('[data-node-id]')?.dataset.nodeId;
+    const a = this.nodes.get(source), b = id && this.nodes.get(id);
+    return a && b && this.element.contains(element) ? filingRequest(a, b) : undefined;
+  }
   private portAt(event: MouseEvent) {
     const doc = this.element.ownerDocument;
     const element = doc.elementFromPoint ? doc.elementFromPoint(event.clientX, event.clientY) : eventElement(event);
@@ -361,7 +367,6 @@ export class GraphCanvas {
     return portPoint(this.nodes.get(port.id)!, this.positions[port.id]!, port.side);
   }
   private cancel(): void {
-    this.clearClick();
     if (this.gesture?.active) {
       if (this.gesture.type === 'node' && this.gesture.id) this.positions[this.gesture.id] = this.gesture.original;
       if (this.gesture.type === 'pan') { this.viewport.x = this.gesture.original.x; this.viewport.y = this.gesture.original.y; this.transform(); }
@@ -391,7 +396,6 @@ export class GraphCanvas {
       const key = toggle.dataset.groupKey!;
       if (this.expandedGroups.has(key)) this.expandedGroups.delete(key);
       else this.expandedGroups.add(key);
-      this.clearClick();
       this.render(this.snapshot, this.getLayout());
       this.scene.world.querySelectorAll<HTMLButtonElement>('[data-group-key]').forEach(button => {
         if (button.dataset.groupKey === key) button.focus({preventScroll: true});
@@ -408,48 +412,33 @@ export class GraphCanvas {
       this.callbacks.onDrop(request);
       this.flushPending();
     } else if (action === 'open' || action === 'open-note') {
-      this.clearClick();
       if (event.detail < 2) this.callbacks.onOpen(id);
       this.flushPending();
     }
     else if (action === 'connect') {
-      this.clearClick();
       this.stopAnimation();
       this.keyboardSource = id;
       this.element.classList.add('is-connecting');
       this.scene.nodes.get(id)?.classList.add('is-connection-source');
       this.hint.textContent = `连接起点：${this.nodes.get(id)?.title}`;
     } else if (action === 'focus') {
-      this.clearClick();
-      if (event.detail === 0) { this.callbacks.onFocus(id); this.flushPending(); }
-      else {
-        this.clickId = id;
-        this.clickTimer = this.win.setTimeout(() => {
-          this.clearClick(); this.flushPending();
-          if (!this.destroyed && this.nodes.has(id)) this.callbacks.onFocus(id);
-        }, 250);
-      }
+      if (event.detail < 2) this.callbacks.onFocus(id);
+      this.flushPending();
     }
   }
 
-  private clearClick(): void { this.win.clearTimeout(this.clickTimer); this.clickTimer = 0; this.clickId = undefined; }
   private doubleClick(event: MouseEvent): void {
     if (Date.now() < this.ignoreClickUntil || this.gesture || this.keyboardSource) return;
     const target = eventElement(event);
     if (target && !target.closest('[data-node-id], .brain-zoom, .brain-overflow, button, input, .brain-edge')) {
       event.preventDefault();
-      this.clearClick(); this.flushPending();
+      this.flushPending();
       this.callbacks.onNewNote();
       return;
     }
-    if (target?.closest<HTMLElement>('[data-action]')?.dataset.action !== 'focus') return;
-    const id = this.clickId ?? target?.closest<HTMLElement>('[data-node-id]')?.dataset.nodeId;
-    this.clearClick(); this.flushPending();
-    if (id && this.nodes.has(id)) { event.preventDefault(); (this.callbacks.onEdit ?? this.callbacks.onOpen)(id); }
   }
 
   private context(event: MouseEvent): void {
-    this.clearClick();
     const target = eventElement(event);
     const edge = target?.closest<SVGElement>('.brain-edge');
     if (edge?.dataset.source && edge.dataset.target) {

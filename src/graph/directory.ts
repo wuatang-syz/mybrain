@@ -1,6 +1,13 @@
-import type {NoteRecord} from '../model/types';
+import type {GraphAccess, NoteRecord} from '../model/types';
 
 export const VAULT_ROOT = '/';
+export function isRootNote(note?: Pick<NoteRecord, 'notePath'>): boolean {
+  return !!note?.notePath && !note.notePath.includes('/');
+}
+/** linked() includes incoming and outgoing references, excluding directory edges. */
+export function isIsolatedNote(graph: GraphAccess, id: string): boolean {
+  return isRootNote(graph.get(id)) && graph.linked(id).length === 0;
+}
 export const parentPath = (path: string): string => path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '';
 export const joinPath = (parent: string, name: string): string => parent && parent !== '/' ? `${parent}/${name}` : name;
 export const renamePath = (path: string, from: string, to: string): string =>

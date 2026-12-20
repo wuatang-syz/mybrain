@@ -11,7 +11,7 @@ export const edgeKey = (edge: GraphEdge): string => JSON.stringify([edge.kind, .
 export function planEdgeRoutes(core: Map<string, GraphNode>, positions: Record<string, Point>, edges: GraphEdge[]): Map<string, EdgeRoute> {
   const routes = new Map<string, EdgeRoute>();
   const outer: {edge: GraphEdge; side: EdgeRoute['side']; low: number; high: number; parent?: string}[] = [];
-  const ys = [...core.keys()].flatMap(id => positions[id] ? [positions[id]!.y] : []);
+  const ys = [...core.values()].flatMap(node => node.zone !== 'outer' && positions[node.id] ? [positions[node.id]!.y] : []);
   const middle = ys.length ? Math.min(...ys) + Math.max(...ys) : 0;
   for (const edge of edges) {
     const a = core.get(edge.source), b = core.get(edge.target);
@@ -53,7 +53,7 @@ export function routedEdgePaths(renderer: NativeRenderer, edge: GraphEdge, core:
   };
   const a = box(edge.source), b = box(edge.target);
   if (!a || !b) return;
-  const boxes = [...core.keys()].map(box).filter((item): item is NonNullable<typeof item> => !!item);
+  const boxes = [...core.values()].filter(node => node.zone !== 'outer').map(node => box(node.id)).filter((item): item is NonNullable<typeof item> => !!item);
   const left = Math.min(...boxes.map(p => p.left)), right = Math.max(...boxes.map(p => p.right));
   const gutter = 22 + route.lane * 8;
   if (route.side === 'left' || route.side === 'right') {

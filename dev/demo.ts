@@ -1,4 +1,5 @@
 import { graphStatistics } from '../src/ui/statistics';
+import {isIsolatedNote} from '../src/graph/directory';
 import {previewVault} from './vault';
 import type { GraphNode, LayoutState, Neighborhood, RelationRequest, RelationKind } from '../src/model/types';
 import { GraphCanvas } from '../src/ui/canvas';
@@ -85,9 +86,10 @@ function openNote(id: string): void {
   const title = document.createElement('h2'); title.textContent = graph.get(id)!.title; editor.append(title);
   const label = document.createElement('p'); label.textContent = '示例笔记 · 内部链接写入正文'; editor.append(label);
   const pre = document.createElement('pre'); pre.textContent = contents.get(id) ?? ''; editor.append(pre);
-  if (followActive && focus !== id) chooseFocus(id);
+  if (followActive && focus !== id && !isIsolatedNote(graph, id)) chooseFocus(id);
 }
 function chooseFocus(id: string): void {
+  if (isIsolatedNote(graph, id)) {openNote(id); return;}
   if (id === focus) return; layouts.set(focus, canvas.getLayout()); focus = id; selectedNoteId = undefined;
   history = [...history.slice(0, cursor + 1), id]; cursor = history.length - 1; render();
 }
@@ -104,6 +106,15 @@ function chooseRelation(source: string, target: string): void {
 }
 function showError(error: unknown): void { status.textContent = error instanceof Error ? error.message : String(error); }
 async function apply(request: RelationRequest): Promise<void> {
+  if (request.kind !== 'jump' && isIsolatedNote(graph, request.target)) {
+    const dialog = makeDialog('移动孤立笔记');
+    const preview = document.createElement('p'); preview.textContent = relations.describe(request);
+    const move = document.createElement('button'); move.textContent = '移动';
+    move.onclick = () => {
+      void relations.apply(request).then(() => {dialog.close(); render();}).catch(showError);
+    };
+    dialog.append(preview, move); return;
+  }
   try {await relations.apply(request); render();} catch (error) {showError(error);}
 }
 const canvas = new GraphCanvas(stage, {

@@ -2,10 +2,14 @@ import {type MindMapSettings} from '../../mind-map-settings';
 import type {GraphNode, Neighborhood, Point} from '../../model/types';
 import {siblingParent} from '../canvas/groups';
 import {nodeSize} from '../canvas/node-size';
+import {allowsPort} from '../canvas/ports';
+import {portScale} from './nodes';
+import {parentPath, VAULT_ROOT} from '../../graph/directory';
 
 export function orderedSnapshot(snapshot: Neighborhood, order: string[]): Neighborhood {
   const ranks = new Map(order.map((id, index) => [id, index]));
-  return {...snapshot, nodes: [...snapshot.nodes].sort((a, b) => (ranks.get(a.id) ?? order.length) - (ranks.get(b.id) ?? order.length))};
+  const rank = (node: GraphNode) => node.zone === 'outer' ? order.length : ranks.get(node.id) ?? order.length;
+  return {...snapshot, nodes: [...snapshot.nodes].sort((a, b) => rank(a) - rank(b))};
 }
 export function sameSortGroup(snapshot: Neighborhood, a: GraphNode, b: GraphNode): boolean {
   return a.zone !== 'focus' && a.zone !== 'outer' && a.zone === b.zone &&
@@ -18,6 +22,8 @@ export function moveInOrder(order: string[], source: string, target: string): st
 }
 
 interface DragHost {
+  scale(): number;
+  press(id?: string): void;
   settings?(): MindMapSettings;
   element: HTMLCanvasElement;
   snapshot(): Neighborhood | undefined;
@@ -30,6 +36,8 @@ interface DragHost {
   finish(id: string, target: string): void;
   suppressClick(): void;
   click(id: string): void;
+  moveFile?(id: string, folder: string): void;
+  openTab?(id: string): void;
   focus(): void;
   /** Open up the pending slot inside the dragged node's group and mark where it lands. */
   preview(id?: string, target?: string): void;
@@ -39,7 +47,7 @@ interface DragHost {
 
 /** Body dragging reorders a relation group; connectors retain their relation-editing gesture. */
 export class StructuralDrag {
-  private gesture?: {id: string; pointer: number; start: Point; offset: Point; original: Record<string, Point>; moved: boolean; target?: string};
+  private gesture?: {id: string; pointer: number; start: Point; offset: Point; original: Record<string, Point>; moved: boolean; target?: string; filing: boolean; tab: boolean};
   private cleanups: (() => void)[] = [];
   constructor(private host: DragHost) {
     const win = host.element.ownerDocument.defaultView!;
@@ -47,7 +55,10 @@ export class StructuralDrag {
       target.addEventListener(type, callback, capture);
       this.cleanups.push(() => target.removeEventListener(type, callback, capture));
     };
-    listen(host.element, 'pointerdown', event => this.start(event as PointerEvent));
+    // Claim note bodies before PIXI's canvas capture listener can start a background pan.
+    listen(win, 'pointerdown', event => {
+      if (event.target === host.element) this.start(event as PointerEvent);
+    });
     listen(win, 'pointermove', event => this.move(event as PointerEvent));
     listen(win, 'pointerup', event => this.end(event as PointerEvent));
     listen(win, 'pointercancel', event => {if ((event as PointerEvent).pointerId === this.gesture?.pointer) this.cancel();});
@@ -63,11 +74,15 @@ export class StructuralDrag {
       const p = this.host.positions()[node.id]; if (!p) continue;
       const size = nodeSize(node, this.host.settings?.()), x = point.x - p.x, y = point.y - p.y;
       if (Math.abs(x) > size.width / 2 || Math.abs(y) > size.height / 2) continue;
-      // Leave the four connector hit areas to PIXI.
-      if (Math.hypot(x, Math.abs(y) - size.height / 2) < 14 || Math.hypot(Math.abs(x) - size.width / 2, y) < 14) return;
+      const radius = 5 * portScale(this.host.scale());
+      if (allowsPort(node, y < 0 ? 'top' : 'bottom') && Math.hypot(x, Math.abs(y) - size.height / 2) <= radius) return;
+      if (allowsPort(node, x < 0 ? 'left' : 'right') && Math.hypot(Math.abs(x) - size.width / 2, y) <= radius) return;
       this.gesture = {id: node.id, pointer: event.pointerId, start: {x: event.clientX, y: event.clientY},
+        filing: !!this.host.moveFile && event.shiftKey && node.kind !== 'root',
+        tab: !!this.host.openTab && (event.ctrlKey || event.metaKey) && node.kind === 'note',
         offset: {x, y}, original: structuredClone(this.host.positions()), moved: false};
       this.host.focus();
+      this.host.press(node.id);
       // Prevent native force-dragging and canvas panning from competing with this gesture.
       event.stopImmediatePropagation(); event.preventDefault();
       return;
@@ -81,9 +96,26 @@ export class StructuralDrag {
     g.moved = true; this.host.suppressClick();
     const source = this.host.nodes().get(g.id)!, snapshot = this.host.snapshot();
     if (!snapshot) {this.cancel(); return;}
-    if (source.zone === 'focus') {this.host.hint('中心节点不参与排序'); return;}
     const point = this.host.world(event);
     g.target = undefined;
+    if (g.filing) {
+      for (const node of this.host.nodes().values()) {
+        if (node.kind !== 'folder' && node.kind !== 'root') continue;
+        if (node.id === g.id || node.id.startsWith(g.id + '/') || node.id === (parentPath(g.id) || VAULT_ROOT)) continue;
+        const p = g.original[node.id]; if (!p) continue;
+        const size = nodeSize(node, this.host.settings?.());
+        if (Math.abs(point.x - p.x) <= size.width / 2 && Math.abs(point.y - p.y) <= size.height / 2) {
+          g.target = node.id; break;
+        }
+      }
+      this.host.press(g.target);
+      this.host.hint(g.target ? `松开后确认移入「${this.host.nodes().get(g.target)!.title}」` : '拖到目标文件夹以移动文件 · Esc 取消');
+      this.host.lift(g.id);
+      this.host.positions()[g.id] = {x: point.x - g.offset.x, y: point.y - g.offset.y};
+      this.host.draw();
+      return;
+    }
+    if (source.zone === 'focus') {this.host.hint('中心节点不参与排序'); return;}
     let nearest = Infinity;
     for (const node of this.host.nodes().values()) {
       if (node.id === g.id || !sameSortGroup(snapshot, source, node)) continue;
@@ -104,7 +136,12 @@ export class StructuralDrag {
     this.move(event);
     if (!this.gesture) return;
     this.restore();
-    if (!g.moved) this.host.click(g.id);
+    if (!g.moved && g.tab) {this.host.press(); this.host.openTab?.(g.id);}
+    else if (!g.moved) this.host.click(g.id);
+    else if (g.filing) {
+      this.host.press();
+      if (g.target && event.target === this.host.element) this.host.moveFile?.(g.id, g.target);
+    }
     else if (g.target) this.host.finish(g.id, g.target);
   }
   private restore(): void {
@@ -113,7 +150,11 @@ export class StructuralDrag {
     this.host.preview(); this.host.lift();
     this.host.hint(''); this.host.draw();
   }
-  cancel(): void {if (this.gesture?.moved) this.host.suppressClick(); this.restore();}
+  cancel(): void {
+    if (this.gesture?.moved) this.host.suppressClick();
+    if (this.gesture) this.host.press();
+    this.restore();
+  }
   active(): boolean {return !!this.gesture;}
   savedPositions(): Record<string, Point> | undefined {return this.gesture?.original;}
   destroy(): void {this.cancel(); for (const cleanup of this.cleanups) cleanup();}

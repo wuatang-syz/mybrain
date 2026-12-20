@@ -2,25 +2,34 @@
 
 Explore folders and linked notes in a mind map, relationship graph or 3D knowledge world. Desktop only. Requires Obsidian 1.8.7 or later.
 
+Open TheMind from the ribbon. Click a folder to explore its contents, or click a note to read it beside the map. The folder tree button lets you search for notes and attachments by path. Right-click a node to rename, duplicate or move a file. The interface is primarily in Chinese.
+
+**Back up your vault before editing.** Dragging normally reorders the map. Shift-dragging to a folder moves the real file after confirmation. Green cards represent root-level notes with no incoming or outgoing links to other notes. Drag a card onto a folder to file it. Deletions follow your Obsidian settings and cannot be undone through the map.
+
+The mind map and relationship graph use Obsidian’s built-in Graph view. Enable the Graph view core plugin to use them. The integration uses internal renderer interfaces that may change with Obsidian updates.
+
 ## 快速开始
 
 从左侧图标打开 TheMind。选择思维导图查看当前笔记的上下级，切换到关系图谱查看文件夹与笔记之间的链接。点击笔记可在右侧阅读，使用搜索可直接定位。
+
+思维导图外围的绿色节点是根目录下没有入链和出链的孤立笔记。把它拖到文件夹上可移入该目录，拖到笔记上可与它放在同一目录。确认路径后才移动文件。通过「更多操作 → 查看孤立笔记」可以查找全部待整理笔记。
+
+点击左上角目录图标可浏览文件夹和附件。右键节点可重命名、创建副本或移动文件。按住 Shift 拖到文件夹可移动真实文件，普通拖动只调整顺序。详见[目录操作说明](docs/directory-hierarchy.md)。
 
 移动节点可能移动真实文件，添加跳转会修改笔记正文。首次使用请先备份仓库。
 
 ## 知识世界
 
-点击顶部的 **知识世界**，所有笔记和文件夹共同构成一颗三维星球，中心稍密，外围渐疏。顶层目录按颜色分区，子目录在各区内相邻排列，根目录直属笔记单独成组。笔记的直接关联越多，星点越大。文件夹颜色较浅。目录归属只参与布局，所有可见连线均为真实引用。全景优先显示引用最多的 24 对跨领域关系，每对选一条引用。放大后逐步显示目录名称和更多引用。底部始终统计全部引用。
+点击顶部的 **知识世界**，右上角可切换 **原生** 和 **增强**。切换会重新布局并重置镜头，笔记内容保持不变。
 
-- 进入全景时镜头会缓慢环绕，鼠标在图中移动或操作即停。点击左上角「旋转」可继续。系统开启减弱动态效果时默认静止。
-- 拖动旋转，右键拖动平移，滚轮缩放。全景默认隐藏名称，悬停查看，点击文件夹球飞入该目录。
-- 悬停查看路径、关联数量和正文摘录。单击聚焦并高亮引用，双击在右侧阅读。画面边缘的标签能带你前往视野外的关联笔记。
-- 搜索标题或路径可以定位笔记和文件夹。用左上角的前进、后退恢复视角，点击全景返回整个知识库。重新进入从全景开始。
-- 知识世界只读取本地索引和预览内容。若 WebGL 不可用，可重试或切回思维导图。大库使用批量星点绘制。
+- **原生** 为默认视图。它沿用 3D Force Graph 的 [large-graph 示例](https://vasturiano.github.io/3d-force-graph/example/large-graph/) 的渲染、力学参数和初始镜头。自动配色按顶层目录分组，保留双向引用。悬停显示目录和标题，拖动节点可临时调整位置。可以滚轮缩放，默认镜头可能只显示部分节点。
+- **增强** 按关联数量调整节点大小，使用批量绘制。全景缓慢旋转，移动指针即可暂停。悬停查看摘录，聚焦后显示关联标签和方向。放大后可点击目录圆环。每对相连笔记共用一条线。
+- 两种视图均支持拖动旋转、右键平移、滚轮缩放、单击聚焦和双击阅读。搜索可以定位笔记或文件夹。再次点击顶部的 **知识世界** 回到初始镜头。
+- 知识世界只读取本地索引与预览内容。若 WebGL 不可用，可重试或切回思维导图。
 
 ### Desktop controls
 
-Select **知识世界** for the full vault. Drag to orbit, right-drag to pan, and scroll to zoom. Hover for a local preview, click to focus and double-click to read. Use search, back, forward or **全景** to navigate. The 3D view requires WebGL 2 and works offline.
+Select **知识世界** for the native 3D Force Graph renderer. Switch to **增强** for automatic rotation and relationship overlays. Drag to orbit, right-drag to pan, and scroll to zoom. Hover for a local preview, click to focus and double-click to read. Use search, back, forward or **全景** to navigate. The 3D view requires WebGL 2 and works offline.
 
 ## Install
 

@@ -13,9 +13,19 @@ export interface EdgeCurve {controls: [Point, Point]; to: Point}
 /** Child branches leave a common vertical trunk before fanning into column centers. */
 export function edgeCurves({from, to, controls, via, trunk}: EdgeGeometry): EdgeCurve[] {
   if (via) {
-    const start = via.drawStem === false ? via : trunk?.to ?? from;
-    const rise = to.y - start.y;
-    return [{controls: [{x: start.x, y: start.y + rise * .60}, {x: to.x, y: to.y - rise * .35}], to}];
+    const start = trunk?.to ?? from;
+    const end = via.branchY === undefined ? to : {x: via.x, y: via.y};
+    const rise = end.y - start.y;
+    const curves: EdgeCurve[] = [];
+    if (via.drawStem !== false) curves.push({controls: [
+      {x: start.x, y: start.y + rise * .54}, {x: end.x, y: end.y - rise * .32},
+    ], to: end});
+    if (via.branchY !== undefined) {
+      const turn = {x: via.x, y: via.branchY};
+      if (via.drawStem === false) curves.push({controls: [end, turn], to: turn});
+      curves.push({controls: [{x: turn.x, y: to.y - 3}, {x: turn.x + (via.rightEdge ? -6 : 6), y: to.y}], to});
+    }
+    return curves;
   }
   return controls ? [{controls, to}] : [];
 }
@@ -26,7 +36,8 @@ export function edgeGeometry(renderer: NativeRenderer, edge: GraphEdge, core: Ma
   const from = {x: source.x, y: source.y}, to = {x: target.x, y: target.y};
   if (route && edge.kind === 'hierarchy' && a?.zone === 'focus' && b?.zone === 'child') {
     from.y += nodeSize(a, settings).height / 2;
-    to.y -= nodeSize(b, settings).height / 2;
+    if (route.branchY === undefined) to.y -= nodeSize(b, settings).height / 2;
+    else to.x += (route.rightEdge ? 1 : -1) * nodeSize(b, settings).width / 2;
     const trunk = route.drawStem === false ? undefined : {
       to: {x: from.x, y: from.y + Math.min(24, Math.max(10, (route.y - from.y) * .22))},
       draw: route.drawTrunk === true,
@@ -37,7 +48,7 @@ export function edgeGeometry(renderer: NativeRenderer, edge: GraphEdge, core: Ma
     const sign = to.x >= from.x ? 1 : -1;
     if (a) from.x += nodeSize(a, settings).width / 2 * sign;
     to.x -= nodeSize(b, settings).width / 2 * sign;
-    const stem = from.x + (to.x - from.x) * .66;
+    const stem = (from.x + to.x) / 2;
     return {from, to, controls: [{x: stem, y: from.y}, {x: stem, y: to.y}]};
   }
   if (edge.kind === 'hierarchy') {

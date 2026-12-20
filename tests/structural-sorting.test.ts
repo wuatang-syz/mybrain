@@ -37,8 +37,8 @@ function fixture(scale = 1) {
   const s = snapshot(), element = document.createElement('canvas'); document.body.append(element);
   const positions = {Root: {x: 0, y: 0}, A: {x: 100, y: 100}, B: {x: 300, y: 100}};
   const finish = vi.fn(), click = vi.fn(), suppressClick = vi.fn(), preview = vi.fn(), lift = vi.fn();
-  const focus = vi.fn();
-  const sorter = new StructuralDrag({element, snapshot: () => s,
+  const focus = vi.fn(), press = vi.fn();
+  const sorter = new StructuralDrag({element, press, scale: () => scale, snapshot: () => s,
     nodes: () => new Map(s.nodes.filter(n => n.id === 'Root' || n.id === 'A' || n.id === 'B').map(n => [n.id, n])), positions: () => positions,
     world: event => ({x: event.clientX / scale, y: event.clientY / scale}), enabled: () => true,
     draw: vi.fn(), hint: vi.fn(), focus, finish, click, suppressClick, preview, lift});
@@ -47,8 +47,43 @@ function fixture(scale = 1) {
     Object.defineProperty(event, 'pointerId', {value: id});
     (type === 'pointerdown' ? element : window).dispatchEvent(event);
   };
-  return {sorter, pointer, positions, finish, click, suppressClick, focus, preview, lift, element, dispose: () => {sorter.destroy(); element.remove();}};
+  return {sorter, press, pointer, positions, finish, click, suppressClick, focus, preview, lift, element, dispose: () => {sorter.destroy(); element.remove();}};
 }
+it('marks the pressed label before release, keeps the actual port free and clears on cancel', () => {
+  const f = fixture();
+  f.pointer('pointerdown', 100, 86);
+  expect(f.press).not.toHaveBeenCalled();
+  f.pointer('pointerdown', 100, 93);
+  expect(f.press).toHaveBeenCalledWith('A');
+  expect(f.click).not.toHaveBeenCalled();
+  f.pointer('pointercancel', 100, 93);
+  expect(f.press).toHaveBeenLastCalledWith();
+  f.dispose();
+});
+it('uses Shift to move into a folder without reordering, and Ctrl to open a note in a tab', () => {
+  const element = document.createElement('canvas'); document.body.append(element);
+  const s = snapshot(), nodes = new Map(s.nodes.map(n => [n.id, n]));
+  nodes.get('A')!.kind = 'note'; nodes.get('B')!.kind = 'folder';
+  const positions = {A: {x: 100, y: 100}, B: {x: 300, y: 100}};
+  const moveFile = vi.fn(), openTab = vi.fn(), finish = vi.fn(), click = vi.fn();
+  const sorter = new StructuralDrag({element, snapshot: () => s, nodes: () => nodes, positions: () => positions,
+    scale: () => 1, world: event => ({x: event.clientX, y: event.clientY}), enabled: () => true,
+    draw: vi.fn(), hint: vi.fn(), focus: vi.fn(), finish, click, moveFile, openTab, press: vi.fn(),
+    suppressClick: vi.fn(), preview: vi.fn(), lift: vi.fn()});
+  const pointer = (type: string, x: number, shiftKey = true) => element.dispatchEvent(new MouseEvent(type, {
+    clientX: x, clientY: 100, shiftKey, ctrlKey: !shiftKey, bubbles: true, cancelable: true,
+  }));
+  pointer('pointerdown', 100); pointer('pointermove', 300); pointer('pointerup', 300);
+  expect(moveFile).toHaveBeenCalledExactlyOnceWith('A', 'B');
+  expect(positions.A.x).toBe(100);
+  pointer('pointerdown', 100); pointer('pointerup', 200);
+  pointer('pointerdown', 100); pointer('pointermove', 300); pointer('pointercancel', 300);
+  expect(moveFile).toHaveBeenCalledOnce();
+  pointer('pointerdown', 100, false); pointer('pointerup', 100, false);
+  expect(openTab).toHaveBeenCalledExactlyOnceWith('A');
+  expect(click).not.toHaveBeenCalled(); expect(finish).not.toHaveBeenCalled();
+  sorter.destroy(); element.remove();
+});
 it('opens the pending slot with a lifted node while dragging and clears both on release or cancel', () => {
   const f = fixture();
   f.pointer('pointerdown', 100, 100); f.pointer('pointermove', 300, 100);

@@ -42,7 +42,8 @@ export interface CanvasCallbacks {
   renderIcon?(element: HTMLElement, name: string): void;
   onFocus(id: NoteId): void;
   onOpen(id: NoteId): void;
-  onEdit?(id: NoteId): void;
+  onOpenTab?(id: NoteId): void;
+  onMoveFile?(id: NoteId, folder: NoteId): void;
   onDrop(request: RelationRequest): void;
   onConnect(source: NoteId, target: NoteId): void;
   /** Dragging a core node port onto blank canvas asks for a new note. */

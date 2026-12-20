@@ -74,7 +74,7 @@ export class BrainSettingTab extends PluginSettingTab {
     new Setting(this.containerEl).setName('画布节点上限').setDesc('最多 200 个，超出部分可从画布的节点列表中搜索。')
       .addSlider(slider => slider.setLimits(20, 200, 20).setValue(this.brain.data.settings.maxNodes).setDynamicTooltip()
         .onChange(value => {this.brain.data.settings.maxNodes = value; this.brain.scheduleSave(); this.brain.refreshViews();}));
-    new Setting(this.containerEl).setName('新笔记文件夹').setDesc('相对于当前知识库；留空时放在根目录。')
+    new Setting(this.containerEl).setName('新笔记文件夹').setDesc('留空时，独立新笔记保存在根目录，显示在思维导图外围。指定文件夹后直接归入该目录。')
       .addText(text => text.setPlaceholder('例如：知识').setValue(this.brain.data.settings.newNoteFolder)
         .onChange(value => {this.brain.data.settings.newNoteFolder = value.trim(); this.brain.scheduleSave();}));
     new Setting(this.containerEl).setName('跟随当前笔记').setDesc('在编辑器打开笔记时，同时切换图谱中心。')

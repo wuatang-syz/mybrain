@@ -1,5 +1,8 @@
-import {VAULT_ROOT, joinPath, parentPath} from '../graph/directory';
+import {VAULT_ROOT, isIsolatedNote, joinPath, parentPath} from '../graph/directory';
 import {DirectoryDialog} from './directory-dialog';
+import {FileBrowser, compareFiles} from './file-browser';
+import {siblingPath} from '../obsidian/directory-service';
+import type {TAbstractFile} from 'obsidian';
 import {directoryGraphData} from './native-graph/data';
 import {loadMindMapSettings, type MindMapSettings} from '../mind-map-settings';
 import {MindMapPanel} from './mind-map-panel';
@@ -53,6 +56,7 @@ export class BrainView extends ItemView {
   private followButton: HTMLButtonElement | undefined;
   private creator: NodeCreator | undefined;
   private selectedNoteId?: string;
+  private files?: FileBrowser;
 
   constructor(leaf: WorkspaceLeaf, private readonly brain: BrainPlugin) { super(leaf); }
   getViewType(): string { return VIEW_TYPE; }
@@ -71,6 +75,27 @@ export class BrainView extends ItemView {
       } else void this.brain.runHistory(action);
     }});
     const buttons = this.toolbar.buttons;
+    this.files = new FileBrowser(this.contentEl, this.toolbar.element, this.app.vault, {
+      current: () => this.selectedNoteId ?? this.focusId ?? VAULT_ROOT,
+      open: (file, tab) => this.openFile(file, tab),
+      context: (id, event) => this.context(id, event),
+      create: (folder, isFolder) => isFolder ? this.newFolder(folder) : this.quickNote(folder),
+      move: (id, folder) => this.moveTo(id, folder),
+      rename: file => this.nameFile(file),
+      remove: file => this.removeFile(file),
+      sort: order => {
+        this.canvas?.sortFiles((a, b) => {
+          const left = this.app.vault.getAbstractFileByPath(a), right = this.app.vault.getAbstractFileByPath(b);
+          return left && right ? compareFiles(left, right, order) : a.localeCompare(b);
+        });
+        this.files?.close();
+      },
+    });
+    const refreshFiles = () => this.files?.refresh();
+    this.registerEvent(this.app.vault.on('create', refreshFiles));
+    this.registerEvent(this.app.vault.on('delete', refreshFiles));
+    this.registerEvent(this.app.vault.on('modify', refreshFiles));
+    this.registerEvent(this.app.vault.on('rename', (file, from) => this.files?.renamed(from, file.path)));
     this.backButton = buttons.back; this.nextButton = buttons.next; this.followButton = buttons.follow;
     this.undoButton = buttons.undo; this.redoButton = buttons.redo;
     const folderButton = this.toolbar.menu.createEl('button', {text: '新建文件夹', cls: 'brain-button'});
@@ -133,10 +158,21 @@ export class BrainView extends ItemView {
     this.render();
   }
   handleShortcut(event: KeyboardEvent): void {
+    if ((event.target as HTMLElement).closest('.brain-files')) return;
     if (event.key === 'Escape' && this.mindPanel) {
       event.preventDefault(); event.stopPropagation(); this.closeMindPanel(); return;
     }
     if ((event.target as HTMLElement).closest('input, textarea, select, [contenteditable=true], .brain-mind-settings')) return;
+    if (this.mode === 'mind' && this.canvas?.element.contains(event.target as Node) &&
+      !event.ctrlKey && !event.altKey && !event.metaKey && !event.shiftKey && ['F2', 'Delete'].includes(event.key)) {
+      const id = this.canvas.hoveredId ?? this.focusId;
+      const file = id && id !== VAULT_ROOT ? this.app.vault.getAbstractFileByPath(id) : null;
+      if (file && !event.repeat) {
+        event.preventDefault(); event.stopPropagation();
+        if (event.key === 'F2') this.nameFile(file); else this.removeFile(file);
+      }
+      return;
+    }
     const action = matchShortcut(event, this.brain.data.settings.shortcuts, Platform.isMacOS);
     if (!action) return;
     event.preventDefault(); event.stopPropagation();
@@ -221,6 +257,7 @@ export class BrainView extends ItemView {
     return key ? `可在画布按 ${shortcutLabel(key, Platform.isMacOS)} 撤销。` : '可在更多操作中撤销。';
   }
   private isOuter(id: string): boolean {
+    if (this.mode === 'mind') return isIsolatedNote(this.brain.graph, id);
     const visible = [...(this.neighborhood?.nodes ?? []), ...(this.neighborhood?.overflow ?? [])].find(node => node.id === id);
     if (visible) return visible.zone === 'outer';
     return false;
@@ -228,6 +265,7 @@ export class BrainView extends ItemView {
   focus(id: string, openOuter = true): void {
     if (this.mode === 'world') {this.world?.go(id);return;}
     if (this.isOuter(id)) {
+      if (this.mode === 'mind' && openOuter) this.selectNote(id);
       if (openOuter) void this.brain.openNote(id, this.leaf).catch(error => this.brain.report(error));
       return;
     }
@@ -277,6 +315,12 @@ export class BrainView extends ItemView {
       this.refreshHistoryButtons();
       this.positionSearch(this.graphView?.containerEl); this.graphView?.dataEngine.render(); this.rootBar?.update({path: VAULT_ROOT, title: this.brain.graph.get(VAULT_ROOT)?.title}); this.status.setText(graphStatistics(this.brain.graph)); return;}
     if (this.focusId) this.focusId = this.existingAncestor(this.focusId);
+    if (this.focusId && this.isOuter(this.focusId)) {
+      this.selectedNoteId = this.focusId;
+      this.focusId = VAULT_ROOT;
+      if (this.cursor >= 0) this.history[this.cursor] = VAULT_ROOT;
+      this.saveNavigation();
+    }
     const root = this.brain.data.globalRoot;
     const paths = rootPaths(this.brain.graph, root);
     const path = this.focusId ? paths.get(this.focusId) : undefined;
@@ -306,7 +350,11 @@ export class BrainView extends ItemView {
       this.stage.empty();
       try { this.canvas = new NativeGraphCanvas(this.stage, this.app, this.leaf, {
         renderIcon: setIcon,
-        onEdit: id => {void this.brain.editNote(id, this.leaf).catch(error => this.brain.report(error));},
+        onMoveFile: (id, folder) => this.moveTo(id, folder),
+        onOpenTab: id => {
+          const file = this.app.vault.getFileByPath(id);
+          if (file) this.openFile(file, true);
+        },
         onFocus: id => this.focus(id), onOpen: id => {void this.brain.openNote(id, this.leaf).catch(error => this.brain.report(error));},
         onDrop: request => {void this.apply(request);}, onConnect: (source, target) => this.connect(source, target),
         onCreate: (source, kind, point) => this.openCreator(source, kind, point),
@@ -339,7 +387,7 @@ export class BrainView extends ItemView {
     this.canvas.select(this.selectedNoteId, false);
     this.status.empty();
     const counts = this.status.createSpan({text: graphStatistics(this.brain.graph)});
-    counts.onmouseenter = () => this.showInformation('统计整个知识库；孤立笔记没有连接其他笔记的入链或出链，目录父子关系不影响判定。');
+    counts.onmouseenter = () => this.showInformation('孤立笔记位于库根目录，既没有链接到其他笔记，也没有被其他笔记引用。拖到文件夹或笔记上，可移入对应文件夹。');
     const issues = snapshot.nodes.flatMap(node => node.issues.map(issue => `${node.title}：${issue}`));
     if (issues.length) {
       const issue = this.status.createEl('button', {text: `${issues.length} 条链接提示`, cls: 'brain-issue'});
@@ -492,6 +540,12 @@ export class BrainView extends ItemView {
   }, placeholder, this.mode === 'world').open(); }
   selectNote(id: string): void {
     if (this.mode === 'world') {this.world?.go(id);return;}
+    if (this.mode === 'mind' && isIsolatedNote(this.brain.graph, id)) {
+      this.selectedNoteId = id;
+      this.render();
+      this.canvas?.fit();
+      return;
+    }
     this.focus(id, false);
     this.selectedNoteId = id;
     this.render();
@@ -546,7 +600,8 @@ export class BrainView extends ItemView {
   private async apply(request: RelationRequest, confirmed = false): Promise<boolean> {
     if (this.busy) return false;
     if (request.kind !== 'jump' && !confirmed) {
-      new DirectoryDialog(this.app, '调整目录层级', () => this.brain.relations.describe(request), async () => {
+      const filing = isIsolatedNote(this.brain.graph, request.target) && (request.kind === 'child' || request.kind === 'sibling');
+      new DirectoryDialog(this.app, filing ? '移动孤立笔记' : '调整目录层级', () => this.brain.relations.describe(request), async () => {
         if (!await this.apply(request, true)) throw new Error('目录调整未完成，请检查上方提示。');
       }).open();
       return false;
@@ -559,6 +614,7 @@ export class BrainView extends ItemView {
       } else this.showInformation('这条关系已经存在。', 2000);
       return true;
     } catch (error) {
+      if (confirmed) throw error;
       this.brain.report(error);
       return false;
     } finally {this.busy = false; this.refresh();}
@@ -568,8 +624,10 @@ export class BrainView extends ItemView {
       const items = this.brain.graph.all().filter(node => node.kind !== 'note' && node.id !== id && !node.id.startsWith(id + '/'));
       new NotePicker(this.app, items, target => this.moveTo(id, target), '移动到文件夹…').open(); return;
     }
-    const node = this.brain.graph.get(id)!;
-    new DirectoryDialog(this.app, '移动到文件夹', () => `目标：${joinPath(this.brain.graph.get(folder)?.path ?? '', node.path?.split('/').pop() ?? '')}`, async () => {
+    const file = this.app.vault.getAbstractFileByPath(id);
+    if (!file) return;
+    new DirectoryDialog(this.app, '移动到文件夹', () => `目标：${joinPath(folder, file.name)}`, async () => {
+      if (this.app.vault.getAbstractFileByPath(id) !== file) throw new Error('文件已变化，请重新选择。');
       await this.brain.relations.move(id, folder); this.refresh();
     }).open();
   }
@@ -580,20 +638,73 @@ export class BrainView extends ItemView {
       await this.brain.relations.createFolder(parent, name); this.refresh();
     }, true).open();
   }
+  private openFile(file: TAbstractFile, tab = false): void {
+    if (file instanceof TFile && (tab || file.extension !== 'md')) {
+      void this.app.workspace.getLeaf('tab').openFile(file).catch(error => this.brain.report(error));
+      return;
+    }
+    if (this.mode !== 'mind') this.switchMode('mind');
+    this.focus(file.path, false);
+    if (file instanceof TFile) {
+      if (this.isOuter(file.path)) this.selectNote(file.path);
+      void this.brain.openNote(file.path, this.leaf).catch(error => this.brain.report(error));
+    }
+  }
+  private quickNote(folder: string): void {
+    const path = (name: string) => joinPath(folder, name.trim().replace(/\.md$/i, '') + '.md');
+    new DirectoryDialog(this.app, '新建笔记', name => `目标：${path(name)}`, async name => {
+      await this.brain.relations.createRelative(folder, 'child', name.trim(), '');
+      const file = this.app.vault.getFileByPath(path(name));
+      if (file) {this.files?.close(); this.openFile(file);}
+    }, true).open();
+  }
+  private nameFile(file: TAbstractFile, copy = false): void {
+    const original = file.path;
+    if (original === VAULT_ROOT) return;
+    const name = file instanceof TFile ? file.basename : file.name;
+    const label = copy ? '创建副本' : '重命名';
+    new DirectoryDialog(this.app, label, value => value.trim() ? `目标：${siblingPath(file, value)}` : original, async value => {
+      if (this.app.vault.getAbstractFileByPath(original) !== file) throw new Error('文件已变化，请重新选择。');
+      if (copy && file instanceof TFile) await this.brain.relations.duplicate(file, value);
+      else await this.brain.relations.rename(file, value);
+      this.refresh();
+    }, true, copy ? name + ' 副本' : name, label).open();
+  }
+  private removeFile(file: TAbstractFile): void {
+    const path = file.path;
+    if (!path || path === VAULT_ROOT) return;
+    const what = file instanceof TFile ? path : `文件夹「${path}」及其中的全部内容`;
+    new DirectoryDialog(this.app, '确认删除', () => `将按 Obsidian 的删除设置处理 ${what}。此操作无法通过导图撤销。`, async () => {
+      if (this.app.vault.getAbstractFileByPath(path) !== file) throw new Error('文件已变化，请重新选择。');
+      if (file instanceof TFile && file.extension === 'md') await this.deleteNote(path);
+      else await this.app.fileManager.trashFile(file);
+      this.refresh();
+    }, false, '', '确认删除').open();
+  }
   private context(id: string, event: MouseEvent): void {
-    const node = this.brain.graph.get(id); if (!node) return;
+    const file = id === VAULT_ROOT ? this.app.vault.getRoot() : this.app.vault.getAbstractFileByPath(id);
+    if (!file) return;
+    const node = this.brain.graph.get(id);
     const menu = new Menu();
-    if (node.kind !== 'note') {
+    if (!(file instanceof TFile)) {
       menu.addItem(item => item.setTitle('进入文件夹').setIcon('folder-open').onClick(() => {
         if (this.mode === 'graph') this.switchMode('mind');
         this.focus(id);
       }));
       menu.addItem(item => item.setTitle('新建文件夹').setIcon('folder-plus').onClick(() => this.newFolder(id)));
     }
-    if (node.kind !== 'note') menu.addItem(item => item.setTitle('新建子笔记').setIcon('file-plus').onClick(() => {
+    if (!(file instanceof TFile)) menu.addItem(item => item.setTitle('新建子笔记').setIcon('file-plus').onClick(() => {
+      this.files?.close();
+      if (this.mode !== 'mind') {this.quickNote(id); return;}
       const rect = this.stage?.getBoundingClientRect(); this.openCreator(id, 'child', {x: rect?.left ?? 0, y: rect?.top ?? 0});
     }));
-    if (node.notePath || !node.kind) {
+    if (file instanceof TFile) {
+      menu.addItem(item => item.setTitle('在新标签页打开').setIcon('file-plus-2').onClick(() => this.openFile(file, true)));
+      menu.addItem(item => item.setTitle('在右侧分栏打开').setIcon('columns-2').onClick(() => {
+        void this.app.workspace.createLeafBySplit(this.leaf, 'vertical').openFile(file).catch(error => this.brain.report(error));
+      }));
+    }
+    if (node?.notePath) {
       menu.addItem(item => item.setTitle('打开笔记').setIcon('file-text').onClick(() => {
         void this.brain.openNote(id, this.leaf).catch(error => this.brain.report(error));
       }));
@@ -602,14 +713,27 @@ export class BrainView extends ItemView {
         new NotePicker(this.app, this.brain.graph.all().filter(other => other.id !== id && !!other.notePath), target => {void this.apply({focus: id, target, kind: 'jump'});}).open();
       }));
     }
-    if (node.kind !== 'root') {
+    menu.addSeparator();
+    menu.addItem(item => item.setTitle('在目录中定位').setIcon('folder-tree').onClick(() => this.files?.open(id)));
+    if (id !== VAULT_ROOT) {
+      menu.addItem(item => item.setTitle('重命名…').setIcon('pencil-line').onClick(() => this.nameFile(file)));
+      if (file instanceof TFile) menu.addItem(item => item.setTitle('创建副本…').setIcon('copy-plus').onClick(() => this.nameFile(file, true)));
       menu.addItem(item => item.setTitle('移动到文件夹…').setIcon('folder-input').onClick(() => this.moveTo(id)));
-      if (node.parents[0] !== VAULT_ROOT) menu.addItem(item => item.setTitle('移到知识库根目录').onClick(() => this.moveTo(id, VAULT_ROOT)));
+      if (parentPath(id)) menu.addItem(item => item.setTitle('移到知识库根目录').onClick(() => this.moveTo(id, VAULT_ROOT)));
+      const copy = (value: string) => {void this.contentEl.win.navigator.clipboard.writeText(value).then(() => this.showInformation('已复制')).catch(error => this.brain.report(error));};
+      menu.addItem(item => item.setTitle('复制相对路径').setIcon('copy').onClick(() => copy(id)));
+      if (file instanceof TFile) menu.addItem(item => item.setTitle('复制内部链接').setIcon('link-2').onClick(() =>
+        copy(this.app.fileManager.generateMarkdownLink(file, this.focusId ?? ''))));
     }
-    if (node.notePath || !node.kind) {
+    menu.addItem(item => item.setTitle('更多 Obsidian 操作…').setIcon('ellipsis').onClick(() => {
+      const extra = new Menu();
+      this.app.workspace.trigger('file-menu', extra, file, 'themind', this.leaf);
+      extra.showAtMouseEvent(event);
+    }));
+    if (id !== VAULT_ROOT) {
       menu.addSeparator();
-      menu.addItem(item => item.setTitle('删除笔记（移至回收站）')
-        .setIcon('trash-2').onClick(() => {void this.deleteNote(id);}));
+      menu.addItem(item => item.setTitle(file instanceof TFile ? '删除文件…' : '删除文件夹…')
+        .setIcon('trash-2').onClick(() => this.removeFile(file)));
     }
     menu.showAtMouseEvent(event);
   }
@@ -655,6 +779,7 @@ export class BrainView extends ItemView {
     this.history = this.history.map(map);
   }
   dispose(): void {
+    this.files?.close(); this.files = undefined;
     this.unloadWorld();
     // A restored activation-only view never loaded navigation; do not overwrite saved layouts.
     this.closeMindPanel();

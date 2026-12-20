@@ -19,6 +19,14 @@ export function validName(value: string): string {
   return name;
 }
 
+export function siblingPath(file: TAbstractFile, name: string): string {
+  const ext = file instanceof TFile && file.extension ? '.' + file.extension : '';
+  const value = name.trim();
+  const base = ext && value.toLowerCase().endsWith(ext.toLowerCase()) ? value.slice(0, -ext.length) : value;
+  if (base.startsWith('.')) throw new Error('名称不能以点开头。');
+  return joinPath(parentPath(file.path), validName(base) + ext);
+}
+
 /** One history and queue for directory operations and independent note jumps. */
 export class DirectoryService {
   private queue: Promise<unknown> = Promise.resolve();
@@ -39,12 +47,12 @@ export class DirectoryService {
     return node.path ?? '';
   }
   private moveStep(id: string, folder: string, steps: Step[]): void {
-    const node = this.record(id);
-    if (node.kind === 'root') throw new Error('知识库根节点不能移动。');
-    const from = node.path!, to = joinPath(folder, from.split('/').pop()!);
+    const file = this.file(id);
+    if (!file.path || file.path === '/') throw new Error('知识库根节点不能移动。');
+    const from = file.path, to = joinPath(folder, from.split('/').pop()!);
     if (from === to) return;
     if (folder === from || folder.startsWith(`${from}/`)) throw new Error('不能移动到自身或自己的子文件夹。');
-    steps.push({kind: 'move', from, to, file: this.file(from)});
+    steps.push({kind: 'move', from, to, file});
   }
   describe(request: RelationRequest): string {
     if (request.kind === 'jump') return '添加跳转关联';
@@ -79,6 +87,29 @@ export class DirectoryService {
     if (target.kind === 'note') throw new Error('请选择文件夹。');
     const steps: Step[] = []; this.moveStep(id, target.path ?? '', steps); return this.commit(steps);
   });}
+  rename(file: TAbstractFile, name: string): Promise<boolean> {
+    const from = file.path;
+    return this.serial(() => {
+      if (!from || from === '/') throw new Error('不能重命名知识库根目录。');
+      const to = siblingPath(file, name);
+      if (from === to) return Promise.resolve(false);
+      return this.commit([{kind: 'move', file, from, to}]);
+    });
+  }
+  duplicate(file: TFile, name: string): Promise<void> {
+    const from = file.path;
+    return this.serial(async () => {
+      await this.indexer.settled();
+      if (this.file(from) !== file) throw new Error('源文件已变化，请重新选择。');
+      const path = siblingPath(file, name);
+      if (file.extension === 'md') {
+        await this.commit([{kind: 'note', path, content: await this.app.vault.read(file)}]);
+      } else {
+        if (this.app.vault.getAbstractFileByPath(path)) throw new Error(`目标已存在：${path}`);
+        await this.app.vault.copy(file, path);
+      }
+    });
+  }
   createFolder(parent: string, name: string): Promise<boolean> {return this.serial(() => {
     const steps: Step[] = [], folder = this.folder(parent);
     steps.push({kind: 'folder', path: joinPath(folder, validName(name))}); return this.commit(steps);

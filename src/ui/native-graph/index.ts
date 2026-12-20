@@ -17,6 +17,7 @@ import {PeripheralDrag} from './peripheral-drag';
 import {isolateStructuralDrag} from './drag-ownership';
 import {relationWindowLayout, windowSource, type WindowLayout, type WindowOffsets, type WindowZone} from '../canvas/windows';
 import {WindowControls} from '../canvas/window-controls';
+import {filingFolder, filingRequest} from '../canvas/isolated';
 
 /** One native graph, including its worker, PIXI stage, search and controls. No second canvas. */
 export class NativeGraphCanvas {
@@ -25,6 +26,9 @@ export class NativeGraphCanvas {
   core = new Map<string, GraphNode>();
   positions: Record<string, Point> = {};
   selected?: string;
+  pressedId?: string;
+  hoveredId?: string;
+  private pointerPosition?: Pick<MouseEvent, 'clientX' | 'clientY'>;
   private readonly native: NativeView;
   private readonly cleanups: (() => void)[] = [];
   private decorations: (() => void)[] = [];
@@ -48,9 +52,6 @@ export class NativeGraphCanvas {
   private groupToggles: GroupToggle[] = [];
   private groupLabels: GroupLabel[] = [];
   private overlayFrame = 0;
-  private lastNodeClick = {id: '', time: 0};
-  private editUntil = 0;
-  private clickTimer = 0;
   private restoredPositions: Record<string, Point> = {};
   private order: string[] = [];
   private structuralDrag?: StructuralDrag;
@@ -93,26 +94,9 @@ export class NativeGraphCanvas {
     renderer.changed = () => {this.originalChanged.call(renderer); this.scheduleOverlay(); this.callbacks.onZoom?.(this.zoomPercent());};
     const click = renderer.onNodeClick, context = renderer.onNodeRightClick;
     renderer.onNodeClick = (event, id, type) => {
-      if (this.port || Date.now() < this.ignoreClickUntil) return;
-      const now = Date.now(), elapsed = now - this.lastNodeClick.time;
-      const double = event.detail >= 2 || (this.lastNodeClick.id === id && elapsed >= 40 && elapsed < 450);
-      if (!double && this.lastNodeClick.id === id && elapsed < 40) return;
-      this.lastNodeClick = {id, time: now};
-      if (this.core.has(id)) {
-        this.clearClick();
-        if (double) this.editNode(id);
-        else {
-          this.clickTimer = this.element.win.setTimeout(() => {
-            this.clickTimer = 0;
-            if (!this.destroyed && this.core.has(id)) this.activateNode(id);
-          }, 400);
-        }
-      }
-      else if (app.vault.getFileByPath(id)?.extension === 'md') {
-        this.clearClick();
-        if (double) this.editNode(id);
-        else this.clickTimer = this.element.win.setTimeout(() => {this.clickTimer = 0; this.callbacks.onOpen(id);}, 400);
-      }
+      this.setPressed();
+      if (this.destroyed || this.port || Date.now() < this.ignoreClickUntil) return;
+      if (this.core.has(id) || app.vault.getFileByPath(id)?.extension === 'md') this.activateNode(id);
       else click?.(event, id, type);
     };
     renderer.onNodeRightClick = (event, id, type) => {
@@ -123,19 +107,34 @@ export class NativeGraphCanvas {
       target.addEventListener(name, callback, capture); this.cleanups.push(() => target.removeEventListener(name, callback, capture));
     };
     const win = container.ownerDocument.defaultView!;
-    let lastSortClick = {id: '', time: 0};
+    // Sorting consumes pointerup during capture. Remember where the pointer actually stopped.
+    listen(win, 'pointerup', event => {
+      const pointer = event as PointerEvent;
+      if (event.target !== renderer.interactiveEl || pointer.pointerType === 'touch') return;
+      this.pointerPosition = {clientX: pointer.clientX, clientY: pointer.clientY};
+      this.scheduleOverlay();
+    }, true);
+    // The whole loose note is a connector. Claim it before the native canvas can start panning.
+    // A node may move away after the first click. Only two blank presses can create a note.
+    let blankPresses = 0;
+    listen(win, 'pointerdown', event => {
+      const pointer = event as PointerEvent;
+      if (pointer.target !== renderer.interactiveEl || pointer.button !== 0) {blankPresses = 0; return;}
+      const point = this.world(pointer);
+      const hit = this.cardAt(point, true) ?? this.cardAt(point, false) ?? renderer.highlightNode;
+      blankPresses = hit || this.portHoverId ? 0 : blankPresses + 1;
+      this.startFiling(pointer);
+    }, true);
     this.structuralDrag = new StructuralDrag({
+      scale: () => renderer.scale, press: id => this.setPressed(id),
+      moveFile: this.callbacks.onMoveFile, openTab: this.callbacks.onOpenTab,
       settings: () => this.settings,
       element: renderer.interactiveEl, nodes: () => this.core, snapshot: () => this.snapshot,
       positions: () => this.positions, world: event => this.world(event), enabled: () => !this.port && !this.destroyed,
       draw: () => {renderer.dragNode = null; this.syncStructuralPositions();}, hint: text => {this.hint.textContent = text;},
       focus: () => {renderer.dragNode = null; this.element.focus({preventScroll: true});},
-      suppressClick: () => {this.ignoreClickUntil = Date.now() + 300; this.clearClick();},
-      click: id => {
-        const now = Date.now(), detail = lastSortClick.id === id && now - lastSortClick.time < 400 ? 2 : 1;
-        lastSortClick = {id, time: now};
-        renderer.onNodeClick?.(new MouseEvent('click', {detail}), id, '');
-      },
+      suppressClick: () => {this.ignoreClickUntil = Date.now() + 300; this.setPressed();},
+      click: id => renderer.onNodeClick?.(new MouseEvent('click'), id, ''),
       finish: (id, target) => this.reorder(id, target),
       preview: (id, target) => this.previewStructuralDrop(id, target),
       lift: id => this.liftStructural(id),
@@ -147,7 +146,7 @@ export class NativeGraphCanvas {
       isNote: id => app.vault.getFileByPath(id)?.extension === 'md',
       world: event => this.world(event), enabled: () => !this.port && !this.destroyed,
       hint: text => {this.hint.textContent = text;}, focus: () => this.element.focus({preventScroll: true}),
-      suppressClick: () => {this.ignoreClickUntil = Date.now() + 300; this.clearClick();},
+      suppressClick: () => {this.ignoreClickUntil = Date.now() + 300; this.setPressed();},
       click: id => renderer.onNodeClick?.(new MouseEvent('click'), id, ''),
       moved: id => {
         const node = renderer.nodeLookup[id]; if (!node) return;
@@ -159,28 +158,31 @@ export class NativeGraphCanvas {
     this.cleanups.push(() => this.peripheralDrag?.destroy());
     listen(win, 'pointermove', event => {this.movePort(event as PointerEvent);}, true);
     listen(win, 'pointerup', event => {this.endPort(event as PointerEvent);}, true);
-    listen(win, 'pointercancel', () => {this.cancelPort();});
-    listen(win, 'blur', () => {this.cancelPort();});
+    listen(win, 'pointercancel', event => {if ((event as PointerEvent).pointerId === this.port?.pointerId) this.cancelPort();}, true);
+    const clearHover = () => {this.pointerPosition = undefined; this.updateHover();};
+    listen(renderer.interactiveEl, 'pointermove', event => {
+      const pointer = event as PointerEvent;
+      if (pointer.buttons || pointer.pointerType === 'touch') {clearHover(); return;}
+      this.pointerPosition = {clientX: pointer.clientX, clientY: pointer.clientY};
+      this.updateHover();
+    }, true);
+    listen(renderer.interactiveEl, 'pointerleave', clearHover);
+    listen(renderer.interactiveEl, 'pointercancel', clearHover);
+    listen(win, 'blur', () => {clearHover(); this.cancelPort();});
     listen(win, 'keydown', event => {if ((event as KeyboardEvent).key === 'Escape') {this.cancelPort();}});
     listen(renderer.interactiveEl, 'pointerdown', () => {
       this.element.focus({preventScroll: true});
     }, true);
     listen(renderer.interactiveEl, 'dblclick', event => {
-      if (this.port) return;
-      this.clearClick();
-      const point = this.world(event as MouseEvent);
-      const target = [...this.core.values()].find(node => {
-        const position = this.positions[node.id]; if (!position) return false;
-        const size = nodeSize(node, this.settings); return Math.abs(point.x - position.x) <= size.width / 2 && Math.abs(point.y - position.y) <= size.height / 2;
-      })?.id ?? renderer.highlightNode?.id;
-      if (target) { event.preventDefault(); event.stopImmediatePropagation(); this.editNode(target); }
-      else this.callbacks.onNewNote();
+      event.preventDefault(); event.stopImmediatePropagation();
+      if (blankPresses >= 2 && !this.port && Date.now() >= this.ignoreClickUntil) this.callbacks.onNewNote();
+      blankPresses = 0;
     }, true);
     listen(renderer.interactiveEl, 'pointerup', () => {
       win.requestAnimationFrame(() => {
         if (this.destroyed) return;
         for (const node of this.snapshot?.nodes ?? []) {
-          if (node.zone !== 'outer') continue;
+          if (node.zone !== 'outer' || this.core.has(node.id)) continue;
           const nativeNode = renderer.nodeLookup[node.id];
           if (!nativeNode) continue;
           if (nativeNode?.fx !== null && nativeNode?.fx !== undefined && nativeNode.fy !== null && nativeNode.fy !== undefined) {
@@ -225,15 +227,9 @@ export class NativeGraphCanvas {
     return relationWindowLayout(orderedSnapshot(windowSource(snapshot), order),
       {width: this.renderer.width, height: this.renderer.height}, this.windowOffsets, this.settings);
   }
-  private editNode(id: string): void {
-    this.clearClick();
-    if (Date.now() < this.editUntil) return;
-    this.editUntil = Date.now() + 500;
-    this.ignoreClickUntil = this.editUntil;
-    (this.callbacks.onEdit ?? this.callbacks.onOpen)(id);
-  }
   private activateNode(id: string): void {
-    this.callbacks.onFocus(id);
+    const node = this.core.get(id);
+    if (node && node.zone !== 'outer') this.callbacks.onFocus(id);
     this.callbacks.onOpen(id);
   }
   zoomPercent(): number {
@@ -267,6 +263,13 @@ export class NativeGraphCanvas {
     });
   }
   getFocus(): string | undefined {return this.snapshot?.focus;}
+  sortFiles(compare: (a: string, b: string) => number): void {
+    if (!this.snapshot) return;
+    this.order = windowSource(this.snapshot).nodes.filter(node => node.zone !== 'focus' && node.zone !== 'outer')
+      .map(node => node.id).sort(compare);
+    this.render(this.snapshot);
+    this.callbacks.onLayout(this.getLayout());
+  }
   private reorder(id: string, target: string): void {
     if (!this.snapshot) return;
     const from = structuredClone(this.positions);
@@ -408,7 +411,9 @@ export class NativeGraphCanvas {
       this.windowLayout = this.layoutWindows(snapshot);
       this.windowOffsets = this.windowLayout.offsets;
       this.displaySnapshot = this.windowLayout.snapshot;
-      this.core = structuralNodes(this.displaySnapshot); this.positions = this.windowLayout.positions;
+      this.positions = this.windowLayout.positions;
+      this.core = new Map(this.displaySnapshot.nodes.filter(node => this.positions[node.id]).map(node => [node.id, node]));
+      for (const id of this.core.keys()) this.pinned.delete(id);
       this.hidden = hiddenNativeNodes(windowSource(snapshot), new Set(this.displaySnapshot.nodes.map(node => node.id)));
       this.groupToggles = []; this.groupLabels = [];
     }
@@ -421,7 +426,7 @@ export class NativeGraphCanvas {
     this.renderOverlay();
     const overflow = this.displaySnapshot?.overflow ?? snapshot.overflow;
     this.overflow.hidden = !overflow.length;
-    this.overflow.textContent = `查看其余 ${overflow.length} 个节点`;
+    this.overflow.textContent = this.displaySnapshot ? `还有 ${overflow.length} 篇孤立笔记` : `查看其余 ${overflow.length} 个节点`;
     if (changed || rootChanged) {
       const dpr = this.element.win.devicePixelRatio || 1;
       if (state?.viewport && (!this.windowControls || state.windows)) {
@@ -561,8 +566,47 @@ export class NativeGraphCanvas {
     const r = this.renderer, rect = r.interactiveEl.getBoundingClientRect(), dpr = this.element.win.devicePixelRatio || 1;
     return {x: ((event.clientX - rect.left) * dpr - r.panX) / r.scale, y: ((event.clientY - rect.top) * dpr - r.panY) / r.scale};
   }
+  private updateHover(): void {
+    let id: string | undefined;
+    if (this.pointerPosition && !this.port && !this.structuralDrag?.active() && !this.renderer.dragNode) {
+      const point = this.world(this.pointerPosition);
+      id = (this.cardAt(point, true) ?? this.cardAt(point, false))?.id;
+    }
+    if (id === this.hoveredId) return;
+    this.hoveredId = id;
+    this.renderer.changed();
+  }
+  private cardAt(point: Point, loose: boolean, padding = 0): GraphNode | undefined {
+    for (const node of this.core.values()) {
+      if ((node.zone === 'outer') !== loose) continue;
+      const p = this.renderer.nodeLookup[node.id];
+      if (!p || p.circle?.visible === false) continue;
+      const size = nodeSize(node, this.settings);
+      if (Math.abs(point.x - p.x) <= size.width / 2 + padding && Math.abs(point.y - p.y) <= size.height / 2 + padding) return node;
+    }
+    return undefined;
+  }
+  private startFiling(event: PointerEvent): void {
+    const r = this.renderer;
+    if (event.target !== r.interactiveEl || event.button !== 0 || this.port || this.structuralDrag?.active() || this.destroyed) return;
+    const note = this.cardAt(this.world(event), true);
+    if (!note) return;
+    event.stopImmediatePropagation(); event.preventDefault();
+    r.dragNode = null;
+    this.element.focus({preventScroll: true});
+    this.setPressed(note.id);
+    this.port = {id: note.id, side: r.nodeLookup[note.id]!.x < 0 ? 'right' : 'left',
+      start: {x: event.clientX, y: event.clientY}, pointerId: event.pointerId};
+  }
   private movePort(event: PointerEvent): void {
     if (!this.port || event.pointerId !== this.port.pointerId) return;
+    const origin = this.core.get(this.port.id);
+    const filing = origin?.zone === 'outer';
+    if (filing) {
+      event.stopImmediatePropagation(); event.preventDefault();
+      if (!this.preview && Math.hypot(event.clientX - this.port.start.x, event.clientY - this.port.start.y) < 6) return;
+      this.setPressed();
+    }
     const source = this.renderer.nodeLookup[this.port.id];
     if (!source?.circle || !this.renderer.hanger) return;
     if (!this.preview) {this.preview = newGraphics(source.circle); this.preview.eventMode = 'none'; this.preview.zIndex = 4; this.renderer.hanger.addChild(this.preview);}
@@ -580,21 +624,45 @@ export class NativeGraphCanvas {
     const b = {x: end.x - dx * .25 - dy / length * arc, y: end.y - dy * .25 + dx / length * arc};
     this.preview.clear().lineStyle(2 / this.renderer.scale, 0x7560dd).moveTo(start.x, start.y)
       .bezierCurveTo(a.x, a.y, b.x, b.y, end.x, end.y);
-    this.hint.textContent = createPreview(this.core.get(source.id)?.title ?? source.id, portKinds[this.port.side]);
+    const target = this.cardAt(end, !filing, 6);
+    const request = origin && target && filingRequest(origin, target);
+    if (request && target) {
+      const p = this.renderer.nodeLookup[target.id]!, size = nodeSize(target, this.settings);
+      this.preview.lineStyle(2 / this.renderer.scale, 0x259c8b)
+        .drawRoundedRect(p.x - size.width / 2 - 4, p.y - size.height / 2 - 4, size.width + 8, size.height + 8, 9);
+      this.hint.textContent = `松开后确认移入「${filingFolder(request)}」 · Esc 取消`;
+    } else this.hint.textContent = filing ? '拖到文件夹或笔记上，移入对应文件夹 · Esc 取消' :
+      createPreview(origin?.title ?? source.id, portKinds[this.port.side]);
     this.renderer.changed();
   }
   private endPort(event: PointerEvent): void {
     const port = this.port;
     if (!port || event.pointerId !== port.pointerId) return;
     const distance = Math.hypot(event.clientX - port.start.x, event.clientY - port.start.y);
+    const point = this.world(event);
+    const origin = this.core.get(port.id), filing = origin?.zone === 'outer';
+    const card = this.cardAt(point, !filing, 6);
+    if (filing || card) {
+      if (filing) {event.preventDefault(); event.stopImmediatePropagation();}
+      const dragged = !!this.preview || distance >= 6;
+      this.cancelPort();
+      if (filing && !dragged) {
+        if ((event.ctrlKey || event.metaKey) && this.callbacks.onOpenTab) this.callbacks.onOpenTab(port.id);
+        else this.renderer.onNodeClick?.(new MouseEvent('click'), port.id, '');
+      }
+      if (distance >= 6 && origin && card && event.target === this.renderer.interactiveEl) {
+        const request = filingRequest(origin, card);
+        if (request) this.callbacks.onDrop(request);
+      }
+      return;
+    }
     const candidates = new Map(this.core);
     if (!candidates.has(port.id) && this.renderer.nodeLookup[port.id]) candidates.set(port.id, {id: port.id, title: port.id, zone: 'outer', issues: [], groupParents: []});
-    const point = this.world(event);
     const radius = 14 * (this.element.win.devicePixelRatio || 1) / this.renderer.scale;
     let target: {id: string; side: PortSide} | undefined;
     for (const id of this.core.keys()) {
       const node = this.renderer.nodeLookup[id];
-      if (!node || id === port.id) continue;
+      if (!node || id === port.id || this.core.get(id)?.zone === 'outer') continue;
       for (const side of ['top', 'bottom', 'left', 'right'] as PortSide[]) {
         if (!allowsPort(this.core.get(id), side)) continue;
         const p = nodePort(this, node, side);
@@ -611,13 +679,16 @@ export class NativeGraphCanvas {
     else if (inside && this.core.has(port.id) && distance >= 64 && !this.renderer.highlightNode) this.callbacks.onCreate(port.id, portKinds[port.side], {x: event.clientX, y: event.clientY});
   }
   private cancelPort(): void {
+    if (this.port && this.pressedId === this.port.id) this.setPressed();
     this.port = undefined;
     this.portHoverId = undefined;
     if (this.preview) {this.preview.parent?.removeChild(this.preview); this.preview.destroy(); this.preview = undefined;}
     this.hint.textContent = '';
   }
-  private clearClick(): void {
-    this.element.win.clearTimeout(this.clickTimer); this.clickTimer = 0;
+  private setPressed(id?: string): void {
+    if (this.pressedId === id) return;
+    this.pressedId = id;
+    if (!this.destroyed) this.renderer.changed();
   }
   private renderOverlay(): void {
     this.overlay.empty();
@@ -645,8 +716,10 @@ export class NativeGraphCanvas {
   }
   private syncOverlay(): void {
     const r = this.renderer, dpr = this.element.win.devicePixelRatio || 1;
-    const hovered = r.highlightNode ? this.core.get(r.highlightNode.id) : undefined;
-    r.interactiveEl.title = hovered?.title ?? '';
+    this.updateHover();
+    const hovered = this.hoveredId ? this.core.get(this.hoveredId) : undefined;
+    r.interactiveEl.title = hovered?.zone === 'outer' ? `${hovered.title} · 孤立笔记，拖到文件夹或笔记上归档`
+      : hovered && hovered.kind !== 'root' ? `${hovered.id} · Shift 拖到文件夹移动` : hovered?.title ?? '';
     const canvas = r.interactiveEl.getBoundingClientRect(), host = this.overlay.parentElement?.getBoundingClientRect();
     if (!host) return;
     if (this.windowLayout) this.windowControls?.update(this.windowLayout, p => ({
@@ -666,7 +739,7 @@ export class NativeGraphCanvas {
   }
   destroy(): void {
     if (this.destroyed) return;
-    this.destroyed = true; this.cancelPort(); this.clearClick(); this.cancelSettle(); this.clearStructuralPreview();
+    this.destroyed = true; this.cancelPort(); this.setPressed(); this.cancelSettle(); this.clearStructuralPreview();
     this.windowControls?.destroy();
     if (this.overlayFrame) this.element.win.cancelAnimationFrame(this.overlayFrame);
     for (const cleanup of this.decorations.reverse()) cleanup(); this.decorations = [];

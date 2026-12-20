@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import {describe, expect, it, vi} from 'vitest';
 import {GraphIndex} from '../src/graph';
+import {directoryRecords} from '../src/graph/directory';
 import type {NoteRecord, Point} from '../src/model/types';
 import {relationWindowLayout, windowSource} from '../src/ui/canvas/windows';
 import {WindowControls} from '../src/ui/canvas/window-controls';
@@ -17,15 +18,46 @@ const catalog = () => new GraphIndex([note('Root'), note('AI', ['Root']),
   ...Array.from({length: 32}, (_, i) => note(`Child ${String(i).padStart(2, '0')}`, ['AI']))]);
 const size = {width: 1200, height: 650};
 
+describe('loose note placement', () => {
+  it.each([360, 900, 1440])('keeps selected root notes visible and disjoint from the structure at %s px', width => {
+    const loose = Array.from({length: 75}, (_, i) => note('很长的孤立笔记标题需要根据可用空间缩短' + i + '.md'));
+    const graph = new GraphIndex(directoryRecords('库', [], [
+      ...loose, ...Array.from({length: 90}, (_, i) => note('项目/任务' + i + '.md')),
+    ]));
+    const preferred = loose.at(-1)!.id;
+    for (const focus of ['/', '项目', '项目/任务0.md']) {
+      const snapshot = graph.neighborhood(focus, 20, preferred);
+      expect(snapshot.nodes.length).toBeLessThanOrEqual(20);
+      expect(snapshot.counts.outer).toBe(75);
+      expect(snapshot.edges.some(e => e.kind === 'hierarchy' && e.target === preferred)).toBe(false);
+      const layout = relationWindowLayout(windowSource(snapshot), {width, height: 490});
+      const cards = layout.snapshot.nodes.filter(n => n.zone === 'outer');
+      expect(cards[0]?.id).toBe(preferred);
+      expect(cards.length + layout.snapshot.overflow.length).toBe(loose.length);
+      expect(new Set([...cards, ...layout.snapshot.overflow].map(n => n.id)).size).toBe(loose.length);
+      for (const card of cards) {
+        const p = layout.positions[card.id]!, s = nodeSize(card);
+        expect(Math.abs(p.x) + s.width / 2).toBeLessThan(layout.width / 2);
+        expect(Math.abs(p.y) + s.height / 2).toBeLessThan(layout.height / 2);
+        for (const other of layout.snapshot.nodes) {
+          if (card === other) continue;
+          const q = layout.positions[other.id]!, t = nodeSize(other);
+          expect(Math.abs(p.x - q.x) >= (s.width + t.width) / 2 || Math.abs(p.y - q.y) >= (s.height + t.height) / 2).toBe(true);
+        }
+      }
+    }
+  });
+});
+
 describe('transparent relation windows', () => {
-  it('shows children in two rows, keeps both inside the canvas and scrolls to every child', () => {
+  it('fits child rows to the viewport, keeps branches inside the canvas and scrolls to every child', () => {
     const source = windowSource(catalog().neighborhood('AI'));
     const first = relationWindowLayout(source, size, {child: 0});
     const area = first.windows.find(w => w.zone === 'child')!;
     const children = first.snapshot.nodes.filter(n => n.zone === 'child');
     expect(children.length).toBeGreaterThanOrEqual(8);
     expect(first.positions['Child 00']!.x).toBe(first.positions['Child 01']!.x);
-    expect(first.positions['Child 01']!.y - first.positions['Child 00']!.y).toBeGreaterThan(48);
+    expect(first.positions['Child 01']!.y - first.positions['Child 00']!.y).toBeGreaterThan(nodeSize(children[0]!).height);
     expect(area.y + area.height + 10).toBeLessThan(size.height / 2);
     const seen = new Set<string>();
     for (let offset = 0; offset <= area.max + 30; offset += 30) {
@@ -47,18 +79,17 @@ describe('transparent relation windows', () => {
     const upperRoute = first.childRoutes['Child 00']!;
     expect(route).toMatchObject({x: upperRoute.x, drawStem: false});
     expect(upperRoute.drawStem).toBe(true);
-    expect(route.x).toBe(first.positions[lower.id]!.x);
-    expect(route.y).toBe(first.positions['Child 00']!.y + nodeSize(lower).height / 2);
+    expect(route.x).toBeLessThan(first.positions[lower.id]!.x - nodeSize(lower).width / 2);
+    expect(route.y).toBe(upperRoute.branchY);
     const geometry = edgeGeometry(renderer, {source: 'AI', target: lower.id, kind: 'hierarchy'}, core, DEFAULT_MIND_MAP, route)!;
     expect(geometry.via).toEqual(route);
-    expect(upperRoute.y).toBeLessThan(area.y);
-    expect(geometry.to.x).toBe(first.positions[lower.id]!.x);
-    expect(geometry.to.y).toBe(first.positions[lower.id]!.y - nodeSize(lower).height / 2);
+    expect(geometry.to.x).toBe(first.positions[lower.id]!.x - nodeSize(lower).width / 2);
+    expect(geometry.to.y).toBe(first.positions[lower.id]!.y);
     const curves = edgeCurves(geometry);
-    expect(curves).toHaveLength(1);
-    for (const control of curves[0]!.controls) expect(control.x).toBe(route.x);
-    expect(curves[0]!.controls[0].y).toBeGreaterThan(route.y);
-    expect(curves[0]!.controls[1].y).toBeLessThan(geometry.to.y);
+    expect(curves).toHaveLength(2);
+    expect(curves[0]!.to).toEqual({x: route.x, y: route.branchY});
+    expect(curves[1]!.to).toEqual(geometry.to);
+    for (const curve of curves) for (const control of curve.controls) expect(control.x).toBeLessThan(geometry.to.x);
     const trunkStarts: Point[] = [];
     expect(Object.values(first.childRoutes).filter(route => route.drawTrunk)).toHaveLength(1);
     // Every upper branch starts vertically at the same trunk endpoint.
@@ -66,7 +97,7 @@ describe('transparent relation windows', () => {
       const upper = edgeGeometry(renderer, {source: 'AI', target: child.id, kind: 'hierarchy'}, core,
         DEFAULT_MIND_MAP, first.childRoutes[child.id])!;
       const [arch] = edgeCurves(upper);
-      expect(edgeCurves(upper)).toHaveLength(1);
+      expect(edgeCurves(upper)).toHaveLength(2);
       const [a, b] = arch!.controls;
       const start = upper.trunk!.to;
       trunkStarts.push(start);
@@ -74,12 +105,22 @@ describe('transparent relation windows', () => {
       expect(start.y - upper.from.y).toBeGreaterThanOrEqual(10);
       expect(start.y - upper.from.y).toBeLessThanOrEqual(24);
       expect(a.x).toBe(start.x);
-      expect(b.x).toBe(upper.to.x);
+      expect(b.x).toBe(upper.via!.x);
       expect(a.y).toBeGreaterThan(start.y);
       expect(b.y).toBeGreaterThan(a.y);
       expect(b.y).toBeLessThan(upper.to.y);
     }
     expect(trunkStarts.every(point => point.x === trunkStarts[0]!.x && point.y === trunkStarts[0]!.y)).toBe(true);
+  });
+  it('balances two inward-facing rails and adapts the row count to height', () => {
+    const source = windowSource(new GraphIndex([note('AI'), ...['A', 'B', 'C', 'D', 'E long title', 'F', 'G'].map(id => note(id, ['AI']))]).neighborhood('AI'));
+    const wide = relationWindowLayout(source, size);
+    expect(wide.childRoutes.A!.x).toBeCloseTo(-wide.childRoutes['E long title']!.x);
+    expect(wide.childRoutes.A!.rightEdge).toBe(true);
+    expect(wide.childRoutes['E long title']!.rightEdge).toBe(false);
+    expect(wide.childRoutes.D!.drawStem).toBe(false);
+    const short = relationWindowLayout(source, {...size, height: 500});
+    expect(short.childRoutes.D!.drawStem).toBe(true);
   });
   it('centers the sibling window on its parent and keeps the top labels inside the canvas', () => {
     const source = windowSource(catalog().neighborhood('AI'));

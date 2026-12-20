@@ -97,7 +97,7 @@ describe('four-direction canvas', () => {
     view.element.querySelector<HTMLButtonElement>('[data-node-id="F"] [data-port="right"]')!.click();
     view.element.dispatchEvent(new MouseEvent('dblclick', {bubbles: true}));
     expect(calls.onNewNote).not.toHaveBeenCalled();
-    expect(calls.onOpen).toHaveBeenCalledExactlyOnceWith('C');
+    expect(calls.onOpen).not.toHaveBeenCalled();
   });
   it('orders sibling groups by parent position instead of sibling titles', () => {
     const graph = new GraphIndex([note('F', {parents: ['Left', 'Right']}), note('Left', {title: 'A'}), note('Right', {title: 'B'}),
@@ -141,13 +141,15 @@ describe('four-direction canvas', () => {
     expect(calls.onOpen).toHaveBeenCalledTimes(2);
     body('C').click(); expect(calls.onFocus).toHaveBeenCalledExactlyOnceWith('C');
   });
-  it('does not replace a core double-click target while metadata refreshes', () => {
-    const {view, body, calls, graph} = mount(); const original = body('C');
-    original.dispatchEvent(new MouseEvent('click', {bubbles: true, detail: 1}));
-    graph.upsert(note('New')); view.render(snapshotFor(graph));
-    expect(body('C')).toBe(original);
-    original.dispatchEvent(new MouseEvent('dblclick', {bubbles: true, detail: 2}));
-    expect(calls.onOpen).toHaveBeenCalledWith('C'); expect(calls.onFocus).not.toHaveBeenCalled();
+  it('focuses immediately and ignores node double-clicks', () => {
+    const {body, calls} = mount();
+    body('C').dispatchEvent(new MouseEvent('click', {bubbles: true, detail: 1}));
+    expect(calls.onFocus).toHaveBeenCalledExactlyOnceWith('C');
+    body('C').dispatchEvent(new MouseEvent('click', {bubbles: true, detail: 2}));
+    body('C').dispatchEvent(new MouseEvent('dblclick', {bubbles: true, detail: 2}));
+    expect(calls.onFocus).toHaveBeenCalledOnce();
+    expect(calls.onOpen).not.toHaveBeenCalled();
+    expect(calls.onNewNote).not.toHaveBeenCalled();
   });
   it('repositions outer node bodies even in a relationship region, and cancels cleanly', () => {
     const {view, body, calls} = mount();

@@ -111,7 +111,7 @@ it.each([1, 2])('fits outer routing gutters within a narrow pane at pixel densit
 it('opens the note as well as focusing a structural node, including the current center', () => {
   const canvas = Object.create(NativeGraphCanvas.prototype) as NativeGraphCanvas;
   const callbacks = {onFocus: vi.fn(), onOpen: vi.fn()};
-  Object.assign(canvas, {callbacks});
+  Object.assign(canvas, {callbacks, core: new Map([['Root', {zone: 'focus'}]])});
   (canvas as unknown as {activateNode(id: string): void}).activateNode('Root');
   expect(callbacks.onFocus).toHaveBeenCalledExactlyOnceWith('Root');
   expect(callbacks.onOpen).toHaveBeenCalledExactlyOnceWith('Root');
@@ -138,9 +138,10 @@ it('keeps existing native node graphics across growth data updates and releases 
 it('restores the structural rectangle when native rendering redraws the same graphic', () => {
   class Graphic {
     shape = '';
+    fillOpacity = 0;
     scale = {set: vi.fn()}; pivot = {set: vi.fn()};
     clear() {this.shape = ''; return this;}
-    lineStyle() {return this;} beginFill() {return this;} endFill() {return this;}
+    lineStyle() {return this;} beginFill(_color: number, alpha = 1) {this.fillOpacity = alpha; return this;} endFill() {return this;}
     drawRoundedRect() {this.shape = 'rectangle'; return this;}
     drawCircle() {this.shape = 'circle'; return this;}
     on() {return this;} destroy() {}
@@ -154,7 +155,30 @@ it('restores the structural rectangle when native rendering redraws the same gra
     connectionSource: () => undefined} as unknown as NodeHost;
   const cleanup = decorateNode(host, node);
   for (let frame = 0; frame < 3; frame++) {node.render(); expect(circle.shape).toBe('rectangle');}
+  expect(circle.fillOpacity).toBe(1);
+  core.set('Root', {...core.get('Root')!, zone: 'child'});
+  for (const highlight of [null, node, null]) {
+    host.hoveredId = highlight?.id;
+    node.render();
+    expect(circle.shape).toBe('rectangle');
+    expect(circle.fillOpacity).toBe(highlight ? 1 : 0);
+  }
+  host.pressedId = 'Root';
+  node.render();
+  expect(circle.fillOpacity).toBe(1);
+  host.pressedId = undefined;
+  node.render();
+  expect(circle.fillOpacity).toBe(0);
   cleanup();
+});
+it('opens a loose note synchronously without changing focus', () => {
+  const {canvas} = portFixture();
+  const callbacks = {onFocus: vi.fn(), onOpen: vi.fn()};
+  Object.assign(canvas, {callbacks});
+  canvas.core.set('Loose.md', {...canvas.core.get('Core')!, id: 'Loose.md', zone: 'outer'});
+  (canvas as unknown as {activateNode(id: string): void}).activateNode('Loose.md');
+  expect(callbacks.onOpen).toHaveBeenCalledExactlyOnceWith('Loose.md');
+  expect(callbacks.onFocus).not.toHaveBeenCalled();
 });
 describe('native graph integration', () => {
  it('uses the shared directory links while keeping same-name notes distinct', () => {
@@ -168,6 +192,7 @@ describe('native graph integration', () => {
   expect(data.nodes['Topic/Topic.md']!.links).toEqual({Topic: true, 'Ref.md': true});
   const local = graph.neighborhood('Topic/Topic.md',200,undefined,'/');
   expect(local.nodes.find(n=>n.id==='Ref.md')?.zone).toBe('jump');
+  expect(local.edges).toContainEqual({source: 'Topic/Topic.md', target: 'Ref.md', kind: 'jump'});
  });
  it('excludes folded and capped nodes without mutating the input graph', () => {
   const graph = new GraphIndex([note('Root'),note('A',['Root']),note('B',['Root'])]);
@@ -186,6 +211,22 @@ describe('native graph integration', () => {
  });
 });
 
+it('highlights the whole label without a click and clears on exit', () => {
+  const {canvas} = portFixture();
+  canvas.renderer.changed = vi.fn();
+  const hover = canvas as unknown as {pointerPosition?: {clientX: number; clientY: number}; updateHover(): void};
+  hover.pointerPosition = {clientX: 32, clientY: 0};
+  hover.updateHover();
+  expect(canvas.hoveredId).toBeUndefined();
+  (canvas as unknown as {cancelPort(): void}).cancelPort();
+  hover.updateHover();
+  expect(canvas.hoveredId).toBe('Core');
+  hover.updateHover();
+  expect(canvas.renderer.changed).toHaveBeenCalledOnce();
+  hover.pointerPosition = undefined;
+  hover.updateHover();
+  expect(canvas.hoveredId).toBeUndefined();
+});
 function portFixture(source = 'Outer') {
   const canvas = Object.create(NativeGraphCanvas.prototype) as NativeGraphCanvas;
   const target = document.createElement('canvas');
@@ -203,6 +244,33 @@ function portFixture(source = 'Outer') {
   return {canvas, callbacks, end};
 }
 describe('native port gestures', () => {
+  it.each(['folder', 'note'] as const)('drags the entire loose card to a %s, including in reverse', kind => {
+    const {canvas, callbacks, end} = portFixture();
+    const loose: GraphNode = {id: 'Outer', title: 'Draft', kind: 'note', notePath: 'Draft.md', zone: 'outer', groupParents: [], issues: []};
+    const id = kind === 'folder' ? 'Topic' : 'Topic/A.md';
+    canvas.core = new Map([[loose.id, loose], [id, {...loose, id, kind, zone: 'focus', notePath: kind === 'note' ? id : undefined}]]);
+    canvas.renderer.nodeLookup[id] = {...canvas.renderer.nodeLookup.Core!, id};
+    end(0, 0);
+    const request = {focus: id, target: loose.id, kind: kind === 'note' ? 'sibling' : 'child'};
+    expect(callbacks.onDrop).toHaveBeenCalledExactlyOnceWith(request);
+    Object.assign(canvas, {port: {id, side: 'right', start: {x: 0, y: 0}, pointerId: 1}});
+    end(-300, 0);
+    expect(callbacks.onDrop).toHaveBeenNthCalledWith(2, request);
+    expect(callbacks.onCreate).not.toHaveBeenCalled();
+  });
+  it('keeps a loose card click distinct from dropping on the root, blank space or another loose card', () => {
+    for (const x of [-298, 0, 100, 500]) {
+      const {canvas, callbacks, end} = portFixture();
+      const click = vi.fn(); canvas.renderer.onNodeClick = click;
+      canvas.core.get('Core')!.kind = 'root';
+      for (const id of ['Outer', 'Other']) canvas.core.set(id, {id, kind: 'note', zone: 'outer', notePath: id + '.md', title: id, groupParents: [], issues: []});
+      canvas.renderer.nodeLookup.Other = {...canvas.renderer.nodeLookup.Outer!, id: 'Other', x: 100};
+      end(x, 0);
+      expect(click).toHaveBeenCalledTimes(x === -298 ? 1 : 0);
+      expect(callbacks.onDrop).not.toHaveBeenCalled();
+      expect(callbacks.onCreate).not.toHaveBeenCalled();
+    }
+  });
   it('connects an outer native dot to the bottom structural port', () => {
     const {callbacks, end} = portFixture(); end(0, 30);
     expect(callbacks.onDrop).toHaveBeenCalledExactlyOnceWith({focus: 'Core', target: 'Outer', kind: 'child'});
@@ -240,10 +308,10 @@ describe('center note keyboard creation', () => {
     return {canvas, callbacks, press};
   }
   it.each([
-    ['ArrowUp', 'parent', {x: -800, y: -880}],
-    ['ArrowDown', 'child', {x: -800, y: -820}],
-    ['ArrowLeft', 'jump', {x: -844, y: -850}],
-    ['ArrowRight', 'sibling', {x: -756, y: -850}],
+    ['ArrowUp', 'parent', {x: -800, y: -873}],
+    ['ArrowDown', 'child', {x: -800, y: -827}],
+    ['ArrowLeft', 'jump', {x: -842, y: -850}],
+    ['ArrowRight', 'sibling', {x: -758, y: -850}],
   ])('creates %s relative to the center at the visible port', (key, kind, point) => {
     const {callbacks, press} = fixture();
     expect(press({key: key as string}).defaultPrevented).toBe(true);

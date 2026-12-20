@@ -5,6 +5,8 @@ import {allowsPort, type PortSide} from '../canvas/ports';
 import { newGraphics, type Graphics, type NativeNode, type NativeRenderer, type PixiEvent } from './types';
 
 export interface NodeHost {
+  pressedId?: string;
+  hoveredId?: string;
   settings?: MindMapSettings;
   renderer: NativeRenderer;
   core: Map<string, GraphNode>; positions: Record<string, Point>; selected?: string;
@@ -15,6 +17,7 @@ export interface NodeHost {
   connectionSource(): string | undefined;
   nodeOpacity?(id: string): number;
 }
+export function portScale(scale: number): number {return Math.max(1, Math.min(2, 1 / scale));}
 export function showPorts(core: boolean, hovered: boolean, connecting: boolean, source: boolean): boolean {
   return connecting ? source || (core && hovered) : hovered;
 }
@@ -43,26 +46,47 @@ export function decorateNode(host: NodeHost, node: NativeNode): () => void {
     render.call(node);
     const {circle, text} = node, renderer = host.renderer;
     if (!circle || !text || !renderer.hanger) return;
+    const highlighted = core ? host.hoveredId === node.id : renderer.highlightNode === node;
     if (core) {
       const size = nodeSize(core, host.settings);
+      const loose = core.zone === 'outer', dark = renderer.containerEl.ownerDocument.body.classList.contains('theme-dark');
+      const active = loose && (host.selected === node.id || host.connectionSource() === node.id);
+      const hovered = highlighted || host.hoveredPort() === node.id;
       // Native rendering may redraw this same Graphics object after a resize,
       // highlight or animation update. Always restore the structural shape.
       {
-        const hovered = renderer.highlightNode === node || host.hoveredPort() === node.id;
-        circle.clear().lineStyle(1.5, hovered || core.zone === 'focus' ? 0x7560dd : 0xa8a3bb).beginFill(0xffffff)
-          .drawRoundedRect(-size.width / 2, -size.height / 2, size.width, size.height, 7).endFill();
+        // Retain the hit rectangle even when only the label is visible.
+        const focus = core.zone === 'focus';
+        if (host.pressedId === node.id) {
+          const stroke = loose ? (dark ? 0x65e1ca : 0x087565) : (dark ? 0xbfaaff : 0x5436ce);
+          const fill = loose ? (dark ? 0x15574e : 0xb7efdf) : focus ? 0x5033bd : (dark ? 0x49387a : 0xded5ff);
+          circle.clear().lineStyle(3, stroke).beginFill(fill)
+            .drawRoundedRect(-size.width / 2, -size.height / 2, size.width, size.height, loose ? size.height / 2 : 7).endFill();
+        } else if (hovered) {
+          const stroke = loose ? (dark ? 0x65cabb : 0x208577) : (dark ? 0xb19afa : 0x7560dd);
+          const fill = loose ? (dark ? 0x214942 : 0xd2f5eb) : focus ? 0x6348cf : (dark ? 0x393052 : 0xeee9ff);
+          circle.clear().lineStyle(2, stroke).beginFill(fill)
+            .drawRoundedRect(-size.width / 2, -size.height / 2, size.width, size.height, loose ? size.height / 2 : 7).endFill();
+        } else if (loose) {
+          circle.clear().lineStyle(active ? 2 : 1, dark ? 0x65cabb : 0x208577, active ? 1 : .6)
+            .beginFill(dark ? 0x183633 : 0xe9f7f3)
+            .drawRoundedRect(-size.width / 2, -size.height / 2, size.width, size.height, size.height / 2).endFill();
+        } else {
+          circle.clear().lineStyle(1, 0x7560dd, 0)
+            .beginFill(0xffffff, focus ? 1 : 0)
+            .drawRoundedRect(-size.width / 2, -size.height / 2, size.width, size.height, 7).endFill();
+        }
         circle.pivot.set(0);
       }
       circle.x = node.x; circle.y = node.y; circle.scale.set(1); circle.alpha = host.nodeOpacity?.(node.id) ?? 1;
-      const dark = renderer.containerEl.ownerDocument.body.classList.contains('theme-dark');
-      circle.tint = core.zone === 'focus' ? 0x7560dd : dark ? 0x34313d : 0xffffff;
+      circle.tint = loose || hovered || host.pressedId === node.id ? 0xffffff : core.zone === 'focus' ? 0x7560dd : dark ? 0x34313d : 0xffffff;
+      circle.cursor = loose ? 'grab' : 'pointer';
       if (node.highlight) node.highlight.visible = false;
       const title = core.displayTitle ?? core.title;
       text.text = (host.settings ?? DEFAULT_MIND_MAP).showIcons && core.icon ? `${core.icon} ${title}` : title; text.anchor?.set(.5); text.x = node.x; text.y = node.y; text.scale.set(1);
       text.alpha = circle.alpha; text.visible = circle.visible;
       if (text.style) Object.assign(text.style, {fontFamily: 'sans-serif', fontWeight: 'normal', fontSize: (host.settings ?? DEFAULT_MIND_MAP).fontSize + (core.zone === 'focus' ? 4 : 0), fill: core.zone === 'focus' ? 0xffffff : dark ? 0xe5e3eb : 0x33313c, wordWrap: false});
     }
-    const highlighted = renderer.highlightNode === node;
     if (highlighted) {
       hoverUntil = Number.POSITIVE_INFINITY;
       if (hideTimer) win.clearTimeout(hideTimer);
@@ -72,7 +96,7 @@ export function decorateNode(host: NodeHost, node: NativeNode): () => void {
       hideTimer = win.setTimeout(() => renderer.changed(), 190);
     }
     wasHovered = highlighted;
-    const sides: PortSide[] = core ? (['top', 'bottom', 'left', 'right'] as PortSide[]).filter(side => allowsPort(core, side))
+    const sides: PortSide[] = core?.zone === 'outer' ? [] : core ? (['top', 'bottom', 'left', 'right'] as PortSide[]).filter(side => allowsPort(core, side))
       : node.id.toLowerCase().endsWith('.md') && node.type !== 'unresolved' ? ['right'] : [];
     for (const side of sides) {
       let port = ports.get(side);
@@ -85,8 +109,9 @@ export function decorateNode(host: NodeHost, node: NativeNode): () => void {
         renderer.hanger.addChild(port); ports.set(side, port);
       }
       const point = nodePort(host, node, side); port.x = point.x; port.y = point.y;
-      port.scale.set(Math.max(1, Math.min(2, 1 / renderer.scale)));
-      const hovered = highlighted || host.hoveredPort() === node.id || (!host.connecting() && Date.now() < hoverUntil);
+      port.scale.set(portScale(renderer.scale));
+      const hovered = highlighted || host.hoveredPort() === node.id ||
+        (host.connecting() ? renderer.highlightNode === node : Date.now() < hoverUntil);
       port.visible = circle.visible && showPorts(!!core, hovered, host.connecting(), host.connectionSource() === node.id);
     }
   };

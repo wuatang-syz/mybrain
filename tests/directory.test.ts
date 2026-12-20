@@ -8,6 +8,7 @@ import {directoryRecords, parentPath, VAULT_ROOT} from '../src/graph/directory';
 import {VaultIndexer} from '../src/obsidian/indexer';
 import {DirectoryService} from '../src/obsidian/directory-service';
 import {isolatedNotes} from '../src/ui/statistics';
+import {filingRequest} from '../src/ui/canvas/isolated';
 import {rootPaths} from '../src/ui/navigation';
 import {directoryGraphData} from '../src/ui/native-graph/data';
 
@@ -94,14 +95,72 @@ describe('directory projection', () => {
     expect(directoryGraphData(f.graph).nodes['Topic/Child.md']!.links['Topic/Topic.md']).toBe(true);
     expect(isolatedNotes(f.graph)).toEqual([]);f.indexer.stop();
   });
-  it('counts notes as isolated even when they have directory parents', () => {
+  it('excludes filed notes from the isolated list', () => {
     const f=sample({'A/A.md':'','A/B.md':'','Loose.md':''});
-    expect(isolatedNotes(f.graph).map(n=>n.id).sort()).toEqual(['A/A.md','A/B.md','Loose.md']);
+    expect(isolatedNotes(f.graph).map(n=>n.id)).toEqual(['Loose.md']);
     expect(directoryRecords('空库',[],[])).toHaveLength(1);f.indexer.stop();
   });
 });
 
 describe('directory commands and history', () => {
+  it('renames a folder and its contents, then undoes and redoes the change', async () => {
+    const f = sample({'项目/草稿.md': '正文', '项目/图.png': 'image', '已存在': null});
+    const folder = f.files.get('项目')!;
+    await expect(f.service.rename(folder, '已存在')).rejects.toThrow('已存在');
+    await expect(f.service.rename(folder, '../外部')).rejects.toThrow();
+    await expect(f.service.rename(f.files.get('/')!, '库')).rejects.toThrow();
+    await f.service.rename(folder, '存档');
+    expect(f.graph.get('存档/草稿.md')).toBeDefined();
+    expect(f.contents.get('存档/图.png')).toBe('image');
+    await f.service.undo();
+    expect(f.contents.get('项目/草稿.md')).toBe('正文');
+    await f.service.redo();
+    expect(f.contents.get('存档/草稿.md')).toBe('正文');
+    f.indexer.stop();
+  });
+  it('copies a note without changing its source and protects edited copies on undo', async () => {
+    const f = sample({'A.md': '正文 [[B]]', 'B.md': '原文'});
+    const file = f.files.get('A.md') as TFile;
+    await expect(f.service.duplicate(file, 'B')).rejects.toThrow('已存在');
+    await f.service.duplicate(file, '副本.md');
+    expect(f.contents.get('副本.md')).toBe('正文 [[B]]');
+    await f.service.rename(file, '新名称');
+    expect(f.contents.get('新名称.md')).toBe('正文 [[B]]');
+    await f.service.undo();
+    f.contents.set('副本.md', '已修改');
+    await expect(f.service.undo()).rejects.toThrow('已被编辑');
+    expect(f.contents.get('A.md')).toBe('正文 [[B]]');
+    f.indexer.stop();
+  });
+  it('moves and restores an attachment without turning it into a note', async () => {
+    const f = sample({'附件': null, '图.png': 'image'});
+    await f.service.move('图.png', '附件');
+    expect(f.contents.get('附件/图.png')).toBe('image');
+    expect(f.graph.get('附件/图.png')).toBeUndefined();
+    await f.service.undo();
+    expect(f.contents.get('图.png')).toBe('image');
+    f.indexer.stop();
+  });
+  it.each(['Projects/One', 'Projects/One/Topic.md'])('files a loose note via %s and restores its peripheral slot on undo', async destination => {
+    const disk = mkdtempSync(join(tmpdir(), 'mybrain-directory-')); diskSamples.push(disk);
+    const f = sample({'Projects/One/Topic.md': 'topic', 'Draft.md': 'keep draft content'}, disk);
+    const nodes = () => f.graph.neighborhood('Projects/One/Topic.md').nodes;
+    const draft = nodes().find(n => n.id === 'Draft.md')!, target = nodes().find(n => n.id === destination)!;
+    expect(draft.zone).toBe('outer');
+    const request = filingRequest(draft, target)!;
+    expect(filingRequest(target, draft)).toEqual(request);
+    expect(f.service.describe(request)).toBe('移动到 Projects/One/Draft.md');
+    await f.service.apply(request);
+    expect(existsSync(join(disk, 'Draft.md'))).toBe(false);
+    expect(readFileSync(join(disk, 'Projects/One/Draft.md'), 'utf8')).toBe('keep draft content');
+    expect(isolatedNotes(f.graph)).toEqual([]);
+    expect(nodes().find(n => n.id === 'Projects/One/Draft.md')?.zone).toBe('sibling');
+    await f.service.undo();
+    expect(nodes().find(n => n.id === 'Draft.md')?.zone).toBe('outer');
+    await f.service.redo();
+    expect(readFileSync(join(disk, 'Projects/One/Draft.md'), 'utf8')).toBe('keep draft content');
+    f.indexer.stop();
+  });
   it('moves real files with attachments and undoes/redoes without changing content', async () => {
     const disk=mkdtempSync(join(tmpdir(),'mybrain-directory-'));diskSamples.push(disk);
     const f=sample({'项目/项目.md':'实际正文','项目/asset.pdf':'asset','Archive':null},disk);

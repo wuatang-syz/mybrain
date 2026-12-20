@@ -83,8 +83,21 @@ export class StarOverlay {
       this.points.set(n, {x, y, r, visible});
       if (visible) this.hits.push(n);
     };
-    for (const n of world.folders) project(n);
+
     for (const n of world.stars) project(n);
+    // A folder is a navigation target, never an extra force node. Mark its
+    // centroid at detail scale only, so empty space stays empty in overview.
+    for (const n of world.folders) {
+      if (n !== focus && (active || n.count < 2 || zoom <= 1.45)) continue;
+      project(n);
+      const p = this.points.get(n);
+      if (!p?.visible) continue;
+      ctx.strokeStyle = tint(n);
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 5, 0, TAU);
+      ctx.stroke();
+    }
     const ink = '#e2edff';
     const dim = '#aec9ee';
     const highlighted = hover ? world.entries.get(hover) : active;

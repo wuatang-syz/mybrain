@@ -14,14 +14,25 @@ describe('creation navigation', () => {
     if (success) expect(focus).toHaveBeenCalledExactlyOnceWith('Source.md');
     else expect(focus).not.toHaveBeenCalled();
   });
-  it('focuses a newly created standalone note so it remains visible', () => {
+  it('keeps the map center and reveals a new loose note at the edge', () => {
+    const view = Object.create(BrainView.prototype) as BrainView;
+    const focus = vi.fn(), fit = vi.fn(), render = vi.fn();
+    const graph = new GraphIndex([{id: 'New.md', title: 'New', notePath: 'New.md', parents: ['/'], links: [], issues: []}]);
+    Object.assign(view, {mode: 'mind', brain: {graph}, focusId: 'Current.md', focus, render, canvas: {fit}});
+    view.selectNote('New.md');
+    expect(focus).not.toHaveBeenCalled();
+    expect(view).toMatchObject({focusId: 'Current.md', selectedNoteId: 'New.md'});
+    expect(render).toHaveBeenCalledOnce();
+    expect(fit).toHaveBeenCalledOnce();
+  });
+  it('focuses a new note created in a configured folder', () => {
     const view = Object.create(BrainView.prototype) as BrainView;
     const focus = vi.fn(), select = vi.fn(), render = vi.fn();
-    Object.assign(view, {brain: {graph: new GraphIndex()}, focusId: 'Current.md', focus, render, canvas: {select}});
-    view.selectNote('New.md');
-    expect(focus).toHaveBeenCalledWith('New.md', false);
+    Object.assign(view, {mode: 'mind', brain: {graph: new GraphIndex()}, focusId: 'Current.md', focus, render, canvas: {select}});
+    view.selectNote('Topic/New.md');
+    expect(focus).toHaveBeenCalledWith('Topic/New.md', false);
     expect(render).toHaveBeenCalledOnce();
-    expect(select).toHaveBeenCalledWith('New.md');
+    expect(select).toHaveBeenCalledWith('Topic/New.md');
   });
 });
 

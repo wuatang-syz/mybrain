@@ -7,10 +7,10 @@ const node = (title: string, zone: GraphNode['zone'] = 'child'): GraphNode => ({
 it('grows with Chinese, Latin and mixed titles with horizontal padding and minimum widths', () => {
   for (const [short, long] of [['学习', '学习方法与知识管理实践'], ['AI', 'Artificial intelligence'], ['AI学习', 'AI学习方法与知识管理实践']]) {
     expect(nodeSize(node(long!)).width).toBeGreaterThan(nodeSize(node(short!)).width);
-    expect(nodeSize(node(long!)).height).toBe(48);
+    expect(nodeSize(node(long!)).height).toBe(30);
   }
   expect(nodeSize(node('学习方法', 'focus')).width).toBeGreaterThan(nodeSize(node('学习方法')).width);
-  expect(nodeSize(node('学习')).width).toBe(72);
+  expect(nodeSize(node('学习')).width).toBe(64);
   expect(nodeSize(node('学习', 'focus')).width).toBe(80);
   expect(nodeSize(node('')).width).toBe(64);
 });
